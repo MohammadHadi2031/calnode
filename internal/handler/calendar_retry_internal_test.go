@@ -133,7 +133,7 @@ func TestFreeBusyRetried_noRetryAfterCallerDeadline(t *testing.T) {
 
 // The Schedule page's warning says which kind of failure it was: one needs a retry, the
 // other the host reconnecting their calendar.
-func TestStaffConflicts_calendarUncheckedSaysWhatToDo(t *testing.T) {
+func TestHostConflicts_calendarUncheckedSaysWhatToDo(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		err  error
@@ -149,7 +149,7 @@ func TestStaffConflicts_calendarUncheckedSaysWhatToDo(t *testing.T) {
 			svc.Register(p)
 			f.h.SetCalendar(svc)
 			start := f.day.Add(10 * time.Hour)
-			cs, err := f.h.staffConflicts(context.Background(), f.etID, []string{f.owner.ID}, start, start.Add(30*time.Minute), "")
+			cs, err := f.h.hostConflicts(context.Background(), f.etID, []string{f.owner.ID}, start, start.Add(30*time.Minute), "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -162,14 +162,14 @@ func TestStaffConflicts_calendarUncheckedSaysWhatToDo(t *testing.T) {
 
 // End to end on the staff path that failed in production: a co-host's calendar that
 // stalls once no longer blocks the booking.
-func TestStaffConflicts_transientCalendarFailureRecovers(t *testing.T) {
+func TestHostConflicts_transientCalendarFailureRecovers(t *testing.T) {
 	f := newStaffFixture(t)
 	svc := calendar.NewService(f.h.db)
 	p := &flakyFreeBusy{script: []error{errStalled}}
 	svc.Register(p)
 	f.h.SetCalendar(svc)
 	start := f.day.Add(14 * time.Hour) // clear of busyBlock's date
-	cs, err := f.h.staffConflicts(context.Background(), f.etID, []string{f.owner.ID}, start, start.Add(30*time.Minute), "")
+	cs, err := f.h.hostConflicts(context.Background(), f.etID, []string{f.owner.ID}, start, start.Add(30*time.Minute), "")
 	if err != nil {
 		t.Fatal(err)
 	}

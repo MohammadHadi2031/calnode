@@ -35,8 +35,8 @@ func TestStaffBooking_forceDoesNotOverrideAnUnmanagedCoHost(t *testing.T) {
 	f.as(t, f.owner, f.h.SetSecretaryHosts, "PUT", "/v1/users/sec-1/secretary-hosts", `{"host_ids":["`+f.owner.ID+`"]}`, f.secretary.ID)
 
 	body := func(force bool, guests string) string {
-		return fmt.Sprintf(`{"host_id":%q,"event_type_id":%q,"start_at":%q,"name":"Walk In","email":"walk@in.example","guests":[%s],"force":%v}`,
-			f.owner.ID, f.etID, f.at("10:00"), guests, force)
+		return fmt.Sprintf(`{"host_ids":[%q,%q],"event_type_id":%q,"start_at":%q,"name":"Walk In","email":"walk@in.example","guests":[%s],"force":%v}`,
+			f.owner.ID, f.member.ID, f.etID, f.at("10:00"), guests, force)
 	}
 	for _, force := range []bool{false, true} {
 		rec := f.as(t, f.secretary, f.h.CreateStaffBooking, "POST", "/v1/staff/bookings", body(force, ""), "")
@@ -107,7 +107,7 @@ func TestSecretary_bookingsPageListsReschedulesAndCancels(t *testing.T) {
 	f.as(t, f.owner, f.h.SetSecretaryHosts, "PUT", "/v1/users/sec-1/secretary-hosts", `{"host_ids":["`+f.owner.ID+`"]}`, f.secretary.ID)
 	// A 60-minute appointment on a 30-minute event type.
 	rec := f.as(t, f.owner, f.h.CreateStaffBooking, "POST", "/v1/staff/bookings", fmt.Sprintf(
-		`{"host_id":%q,"event_type_id":%q,"start_at":%q,"end_at":%q,"name":"Walk In","email":"walk@in.example"}`,
+		`{"host_ids":[%q],"event_type_id":%q,"start_at":%q,"end_at":%q,"name":"Walk In","email":"walk@in.example"}`,
 		f.owner.ID, f.etID, f.at("10:00"), f.at("11:00")), "")
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("staff booking: %d %s", rec.Code, rec.Body.String())

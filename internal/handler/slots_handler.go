@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/calnode/calnode/internal/booking"
 	"github.com/calnode/calnode/internal/slots"
 )
 
@@ -69,12 +71,62 @@ func (h *Handler) GetSlots(w http.ResponseWriter, r *http.Request) {
 	res, err := h.computeSlots(r.Context(), slug, tzName,
 		r.URL.Query().Get("from"), r.URL.Query().Get("to"),
 		slotsWanted{Taken: true, NoticeGap: true})
+	h.writeSlots(w, r, res, err)
+}
+
+// ManageSlots handles GET /manage/{token}/slots (same query as GetSlots): the times the
+// manage link's booking may be rescheduled to (bookingSlots).
+func (h *Handler) ManageSlots(w http.ResponseWriter, r *http.Request) {
+	b, err := h.bookingSvc.ValidateManageToken(r.Context(), r.PathValue("token"))
+	if errors.Is(err, booking.ErrTokenNotFound) {
+		h.writeError(w, http.StatusNotFound, "manage link not found or expired")
+		return
+	}
+	if err != nil {
+		h.logger.ErrorContext(r.Context(), "manage slots: validate token", "error", err)
+		h.writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	q := r.URL.Query()
+	res, err := h.bookingSlots(r.Context(), b, q.Get("tz"), q.Get("from"), q.Get("to"))
+	h.writeSlots(w, r, res, err)
+}
+
+// BookingSlots handles GET /v1/bookings/{id}/slots (signed in; same query as GetSlots):
+// the times a booking the caller may manage can be rescheduled to (bookingSlots). 404
+// when the booking doesn't exist or isn't theirs to manage.
+func (h *Handler) BookingSlots(w http.ResponseWriter, r *http.Request) {
+	user, _ := userFromContext(r.Context())
+	id := r.PathValue("id")
+	ok, err := h.mayManageBooking(r.Context(), user, id)
+	if err != nil {
+		h.logger.ErrorContext(r.Context(), "booking slots: access", "error", err)
+		h.writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if !ok {
+		h.writeError(w, http.StatusNotFound, "booking not found")
+		return
+	}
+	b, err := h.bookingSvc.Get(r.Context(), id)
+	if err != nil {
+		h.logger.ErrorContext(r.Context(), "booking slots: load", "error", err)
+		h.writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	q := r.URL.Query()
+	res, err := h.bookingSlots(r.Context(), b, q.Get("tz"), q.Get("from"), q.Get("to"))
+	h.writeSlots(w, r, res, err)
+}
+
+// writeSlots writes a slots computation as GetSlots' JSON, or its error.
+func (h *Handler) writeSlots(w http.ResponseWriter, r *http.Request, res slotsResult, err error) {
 	switch {
 	case errors.Is(err, errEventTypeNotFound):
 		h.writeError(w, http.StatusNotFound, "event type not found")
 		return
 	case errors.Is(err, errInvalidTimezone):
-		h.writeError(w, http.StatusBadRequest, "invalid tz: "+tzName)
+		h.writeError(w, http.StatusBadRequest, "invalid tz: "+r.URL.Query().Get("tz"))
 		return
 	case errors.Is(err, errBadDateRange):
 		h.writeError(w, http.StatusBadRequest, "from/to must be YYYY-MM-DD and from <= to")
@@ -179,7 +231,66 @@ func (h *Handler) computeSlots(ctx context.Context, slug, tzName, fromStr, toStr
 	if err != nil {
 		return slotsResult{}, err
 	}
+	// Resolve the host pool for this event type by routing mode. Round-robin
+	// offers a slot if any rotation host is free; fixed/collective gate on the
+	// required hosts. Archived hosts are already excluded by resolveEventTypeHosts.
+	hosts, err := h.resolveEventTypeHosts(ctx, et.ID)
+	if err != nil {
+		return slotsResult{}, fmt.Errorf("resolve event-type hosts: %w", err)
+	}
+	// Pool the hosts that gate this event's slots, tagged with the role the engine
+	// needs. Round-robin: required (fixed, always attend) + rotation (pick one).
+	// fixed/collective: the required hosts (all must be free).
+	var pool []poolHost
+	for _, hh := range hosts {
+		if et.RoutingMode == "round_robin" {
+			if hh.Role == "rotation" || hh.Role == "required" {
+				pool = append(pool, poolHost{hh.UserID, hh.Role})
+			}
+		} else if hh.Role == "required" { // fixed + collective gate on required hosts
+			pool = append(pool, poolHost{hh.UserID, hh.Role})
+		}
+	}
+	return h.slotsForPool(ctx, et, pool, "", tzName, fromStr, toStr, want)
+}
 
+// poolHost is one host gating a slots computation, with the role the engine needs.
+type poolHost struct{ id, role string }
+
+// bookingSlots returns the times booking b may be moved to: its own mandatory hosts
+// (booking.Service.MandatorySeats - not the event type's current roster, which may have
+// changed, and not round-robin's other people), every one of them free, at the
+// booking's own length, ignoring the booking itself as busy. Behind the manage page's
+// and the admin Reschedule panel's slot lists, so they offer exactly what
+// validateRescheduleTime accepts. The event type's active/public gate does not apply:
+// an existing booking stays movable after its event type is unpublished.
+func (h *Handler) bookingSlots(ctx context.Context, b *booking.Booking, tzName, fromStr, toStr string) (slotsResult, error) {
+	et, _, _, err := h.queryBookableEventType(ctx, "id = ?", b.EventTypeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return slotsResult{}, errEventTypeNotFound
+	}
+	if err != nil {
+		return slotsResult{}, fmt.Errorf("load event type: %w", err)
+	}
+	seats, err := h.bookingSvc.MandatorySeats(ctx, b)
+	if err != nil {
+		return slotsResult{}, fmt.Errorf("load booking hosts: %w", err)
+	}
+	pool := make([]poolHost, len(seats))
+	for i, id := range seats {
+		pool[i] = poolHost{id, "required"}
+	}
+	et.RoutingMode = "collective"
+	if mins := int(b.EndAt.Sub(b.StartAt) / time.Minute); mins > 0 {
+		et.DurationMinutes = mins
+	}
+	return h.slotsForPool(ctx, et, pool, b.ID, tzName, fromStr, toStr, slotsWanted{Taken: true, NoticeGap: true})
+}
+
+// slotsForPool is the slots computation proper: the free starts of et for the given
+// host pool over [fromStr, toStr] in tzName. excludeBookingID is a booking that must not
+// count as busy (the one being rescheduled); "" for none.
+func (h *Handler) slotsForPool(ctx context.Context, et *bookableEventType, pool []poolHost, excludeBookingID, tzName, fromStr, toStr string, want slotsWanted) (slotsResult, error) {
 	if tzName == "" {
 		tzName = "UTC"
 	}
@@ -194,27 +305,6 @@ func (h *Handler) computeSlots(ctx context.Context, slug, tzName, fromStr, toStr
 		return slotsResult{}, errBadDateRange
 	}
 
-	// Resolve the host pool for this event type by routing mode. Round-robin
-	// offers a slot if any rotation host is free; fixed/collective gate on the
-	// required hosts. Archived hosts are already excluded by resolveEventTypeHosts.
-	hosts, err := h.resolveEventTypeHosts(ctx, et.ID)
-	if err != nil {
-		return slotsResult{}, fmt.Errorf("resolve event-type hosts: %w", err)
-	}
-	// Pool the hosts that gate this event's slots, tagged with the role the engine
-	// needs. Round-robin: required (fixed, always attend) + rotation (pick one).
-	// fixed/collective: the required hosts (all must be free).
-	type poolHost struct{ id, role string }
-	var pool []poolHost
-	for _, hh := range hosts {
-		if et.RoutingMode == "round_robin" {
-			if hh.Role == "rotation" || hh.Role == "required" {
-				pool = append(pool, poolHost{hh.UserID, hh.Role})
-			}
-		} else if hh.Role == "required" { // fixed + collective gate on required hosts
-			pool = append(pool, poolHost{hh.UserID, hh.Role})
-		}
-	}
 	if len(pool) == 0 {
 		// No bookable hosts (e.g. all archived, or a round-robin with no rotation
 		// members) — offer nothing rather than erroring. The notice policy still travels,
@@ -238,7 +328,7 @@ func (h *Handler) computeSlots(ctx context.Context, slug, tzName, fromStr, toStr
 		wg.Add(1)
 		go func(i int, ph poolHost) {
 			defer wg.Done()
-			ha, degraded, err := h.hostAvailability(ctx, ph.id, et.ID, dateFrom, dateTo)
+			ha, degraded, err := h.hostAvailability(ctx, ph.id, et.ID, excludeBookingID, dateFrom, dateTo)
 			if err != nil {
 				errsByHost[i] = err
 				return
@@ -383,7 +473,7 @@ func (h *Handler) hostDisplayMap(ctx context.Context, ids []string) map[string]m
 // loadHostSchedule loads a host's timezone plus the raw availability inputs (weekly
 // rules + date overrides) that slots.ResolveDayWindows needs for eventTypeID. Shared by
 // hostAvailability (slot generation, which layers busy-booking loading on top) and
-// booking_handler.go's hostAvailableAt (booking-time validation), so the two can't
+// booking_handler.go's hostWithinHours (booking-time validation), so the two can't
 // drift. Returns materialized slices, closing each cursor before opening the next — the
 // MaxOpenConns(1) pool can't hold two open cursors at once (see [[sqlite-single-connection]]).
 func (h *Handler) loadHostSchedule(ctx context.Context, userID, eventTypeID string) (*time.Location, []slots.AvailabilityRule, []slots.AvailabilityOverride, error) {
@@ -449,7 +539,7 @@ func (h *Handler) loadHostSchedule(ctx context.Context, userID, eventTypeID stri
 	return hostLoc, rules, overrides, nil
 }
 
-func (h *Handler) hostAvailability(ctx context.Context, userID, eventTypeID string, dateFrom, dateTo time.Time) (slots.HostAvailability, bool, error) {
+func (h *Handler) hostAvailability(ctx context.Context, userID, eventTypeID, excludeBookingID string, dateFrom, dateTo time.Time) (slots.HostAvailability, bool, error) {
 	hostLoc, rules, overrides, err := h.loadHostSchedule(ctx, userID, eventTypeID)
 	if err != nil {
 		return slots.HostAvailability{}, false, err
@@ -469,9 +559,9 @@ func (h *Handler) hostAvailability(ctx context.Context, userID, eventTypeID stri
 	busyRows, err := h.db.QueryContext(ctx, `
 		SELECT b.start_at, b.end_at FROM bookings b
 		JOIN booking_hosts bh ON bh.booking_id = b.id
-		WHERE bh.user_id = ? AND b.status != 'cancelled'
+		WHERE bh.user_id = ? AND b.status != 'cancelled' AND b.id != ?
 		  AND b.start_at >= ? AND b.start_at < ?`,
-		userID, busyFrom, busyTo)
+		userID, excludeBookingID, busyFrom, busyTo)
 	if err != nil {
 		return slots.HostAvailability{}, false, err
 	}

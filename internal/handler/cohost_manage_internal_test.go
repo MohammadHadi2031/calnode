@@ -24,8 +24,8 @@ func TestCoHost_reschedulesMovesAndCancelsASharedBooking(t *testing.T) {
 	}
 
 	rec := f.as(t, f.owner, f.h.CreateStaffBooking, "POST", "/v1/staff/bookings", fmt.Sprintf(
-		`{"host_id":%q,"event_type_id":%q,"start_at":%q,"name":"Walk In","email":"walk@in.example","force":true}`,
-		f.owner.ID, f.etID, f.at("10:00")), "")
+		`{"host_ids":[%q,%q],"event_type_id":%q,"start_at":%q,"name":"Walk In","email":"walk@in.example","force":true}`,
+		f.owner.ID, f.member.ID, f.etID, f.at("10:00")), "")
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("staff booking: %d %s", rec.Code, rec.Body.String())
 	}

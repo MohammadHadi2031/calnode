@@ -299,6 +299,12 @@ func (h *Handler) CreateEventType(w http.ResponseWriter, r *http.Request) {
 	if req.RoutingMode != nil {
 		routingMode = *req.RoutingMode
 	}
+	switch routingMode { // as PATCH: the slot engine and booking know these three
+	case "fixed", "round_robin", "collective":
+	default:
+		h.writeError(w, http.StatusBadRequest, "routing_mode must be 'fixed', 'round_robin', or 'collective'")
+		return
+	}
 	bufBefore, bufAfter, minNotice, maxFuture := 0, 0, 0, 60
 	if req.BufferBeforeMinutes != nil {
 		bufBefore = *req.BufferBeforeMinutes

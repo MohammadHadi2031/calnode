@@ -122,15 +122,16 @@ func TestSecretary_managesOnlyAssignedHosts(t *testing.T) {
 	rec = f.as(t, f.secretary, f.h.ListStaffHosts, "GET", "/v1/staff/hosts", "", "")
 	var hosts struct {
 		Hosts []struct {
-			ID          string           `json:"id"`
-			Self        bool             `json:"self"`
-			HasCalendar bool             `json:"has_calendar"`
-			EventTypes  []staffEventType `json:"event_types"`
+			ID          string `json:"id"`
+			Self        bool   `json:"self"`
+			HasCalendar bool   `json:"has_calendar"`
 		} `json:"hosts"`
+		EventTypes []staffEventType `json:"event_types"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &hosts); err != nil || len(hosts.Hosts) != 2 ||
-		!hosts.Hosts[0].Self || hosts.Hosts[1].ID != f.owner.ID || !hosts.Hosts[1].HasCalendar || len(hosts.Hosts[1].EventTypes) != 1 {
-		t.Fatalf("secretary's hosts = %s; want self, then the owner with a calendar and the intro type", rec.Body.String())
+		!hosts.Hosts[0].Self || hosts.Hosts[1].ID != f.owner.ID || !hosts.Hosts[1].HasCalendar ||
+		len(hosts.EventTypes) != 1 || len(hosts.EventTypes[0].Hosts) != 1 || hosts.EventTypes[0].Hosts[0].ID != f.owner.ID {
+		t.Fatalf("secretary's hosts = %s; want self, then the owner with a calendar, and the intro type with the owner on its roster", rec.Body.String())
 	}
 
 	calURL := "/v1/staff/calendar?from=" + f.at("00:00") + "&to=" + f.day.Add(24*time.Hour).Format(time.RFC3339) + "&host_ids=" + f.owner.ID
@@ -209,7 +210,7 @@ func TestStaffBooking_warnsThenForces(t *testing.T) {
 	f.as(t, f.owner, f.h.SetSecretaryHosts, "PUT", "/v1/users/sec-1/secretary-hosts", `{"host_ids":["`+f.owner.ID+`"]}`, f.secretary.ID)
 
 	body := func(start, end string, force bool) string {
-		return fmt.Sprintf(`{"host_id":%q,"event_type_id":%q,"start_at":%q,"end_at":%q,"name":"Walk In","email":"walk@in.example","timezone":"Asia/Tehran","guests":["pal@in.example"],"force":%v}`,
+		return fmt.Sprintf(`{"host_ids":[%q],"event_type_id":%q,"start_at":%q,"end_at":%q,"name":"Walk In","email":"walk@in.example","timezone":"Asia/Tehran","guests":["pal@in.example"],"force":%v}`,
 			f.owner.ID, f.etID, start, end, force)
 	}
 	if rec := f.as(t, f.member, f.h.CreateStaffBooking, "POST", "/v1/staff/bookings", body(f.at("14:00"), "", false), ""); rec.Code != http.StatusForbidden {
@@ -324,7 +325,7 @@ func TestStaffBooking_namedGuestsZoneAndSecretaryAddsGuest(t *testing.T) {
 	f := newStaffFixture(t)
 	f.as(t, f.owner, f.h.SetSecretaryHosts, "PUT", "/v1/users/sec-1/secretary-hosts", `{"host_ids":["`+f.owner.ID+`"]}`, f.secretary.ID)
 
-	body := fmt.Sprintf(`{"host_id":%q,"event_type_id":%q,"start_at":%q,"name":"Walk In","email":"walk@in.example",
+	body := fmt.Sprintf(`{"host_ids":[%q],"event_type_id":%q,"start_at":%q,"name":"Walk In","email":"walk@in.example",
 		"timezone":"America/New_York","guests":[{"name":"Pat Pal","email":"pal@in.example"},"plain@in.example"]}`,
 		f.owner.ID, f.etID, f.at("14:00"))
 	rec := f.as(t, f.secretary, f.h.CreateStaffBooking, "POST", "/v1/staff/bookings", body, "")

@@ -294,179 +294,71 @@ func resolveBookingHostPool(hosts []EventHost, routingMode string) (candidates, 
 }
 
 // errSlotUnavailable means the requested start_at fails one of the deterministic
-// booking-creation checks below (too soon, too far out, or outside every relevant
-// host's configured hours) — surfaced the same way as a double-booked slot, since from
-// the caller's perspective it's the same "this time doesn't work" outcome.
+// booking-creation checks (too soon, too far out, or a host who must attend is not
+// free) — surfaced the same way as a double-booked slot, since from the caller's
+// perspective it's the same "this time doesn't work" outcome.
 var errSlotUnavailable = errors.New("this slot is no longer available")
 
-// bookingNow is validateBookingTime's clock, a tiny seam (matching
+// bookingNow is withinBookingWindow's clock, a tiny seam (matching
 // internal/handler/livekit_recording.go's timeNow) so tests can pin "now" rather than
 // relying on hardcoded fixture dates staying in the future forever.
 var bookingNow = func() time.Time { return time.Now() }
 
-// validateBookingTime enforces, at creation time, the deterministic rules the public
-// /slots listing already enforces when deciding what to offer (min_notice_minutes,
-// max_future_days, and each host's weekly availability/overrides) — computeSlots and
-// booking.Service.Create previously diverged here: computeSlots applied all three,
-// Create applied none of them, so a raw POST /v1/bookings (or the MCP/assistant
-// equivalents, which share this same call) could submit a start_at that was never
-// actually offered. Double-booking overlap is a separate, atomic check already inside
-// booking.Service.Create; this only covers the parts that don't need a live calendar
-// free/busy fetch, so it stays cheap on the hot path (no external API calls).
-// routingMode/candidates/required must be exactly what will be passed to
-// booking.CreateParams — see resolveBookingHostPool.
-func (h *Handler) validateBookingTime(ctx context.Context, et *bookableEventType, routingMode string, candidates, required []string, startAt, endAt time.Time) error {
+// withinBookingWindow enforces, for a new or moved booking, the two rules the public
+// /slots listing applies that don't depend on any host: min_notice_minutes and
+// max_future_days (0 = the 365-day safety cap, mirroring internal/slots/generate.go).
+// Who is free is hostConflicts' job.
+func withinBookingWindow(et *bookableEventType, startAt time.Time) bool {
 	now := bookingNow().UTC()
-	if startAt.Before(now.Add(time.Duration(et.MinNoticeMinutes) * time.Minute)) {
-		return errSlotUnavailable
-	}
-	maxFuture := now.Add(365 * 24 * time.Hour) // 0 = no configured limit; mirrors internal/slots/generate.go
+	maxFuture := now.Add(365 * 24 * time.Hour)
 	if et.MaxFutureDays > 0 {
 		maxFuture = now.Add(time.Duration(et.MaxFutureDays) * 24 * time.Hour)
 	}
-	if startAt.After(maxFuture) {
-		return errSlotUnavailable
-	}
-
-	// Required hosts (round_robin's fixed attendees, or all of fixed/collective's
-	// candidates when routingMode != round_robin — see resolveBookingHostPool) must
-	// every one be within their own hours.
-	checkAll := required
-	if routingMode != "round_robin" {
-		checkAll = candidates
-	}
-	for _, hostID := range checkAll {
-		ok, err := h.hostAvailableAt(ctx, hostID, et.ID, startAt, endAt)
-		if err != nil {
-			return fmt.Errorf("check host availability: %w", err)
-		}
-		if !ok {
-			return errSlotUnavailable
-		}
-	}
-	if routingMode != "round_robin" {
-		return nil
-	}
-	// Round-robin's rotation pool: at least one candidate must be within their hours
-	// (mirrors slots.pickHosts' round_robin branch — the assignment itself happens
-	// later, inside booking.Service.Create).
-	for _, hostID := range candidates {
-		ok, err := h.hostAvailableAt(ctx, hostID, et.ID, startAt, endAt)
-		if err != nil {
-			return fmt.Errorf("check host availability: %w", err)
-		}
-		if ok {
-			return nil
-		}
-	}
-	return errSlotUnavailable
+	return !startAt.Before(now.Add(time.Duration(et.MinNoticeMinutes)*time.Minute)) && !startAt.After(maxFuture)
 }
 
-// validateRescheduleTime enforces the same min-notice/max-future/availability-window
-// rules on a reschedule's NEW time as validateBookingTime enforces on creation. Reschedule
-// entry points (admin REST, the public manage-token flow, and the MCP tool) previously
-// called straight into booking.Service.Reschedule, which only guards against a double-
-// booking overlap — nothing stopped a manage-token holder from moving their own booking
-// to a time in the next minute, years out, or outside the host's configured hours, even
-// though none of that is reachable through the fixed creation path.
+// validateRescheduleTime checks a reschedule's NEW time the way a new booking is
+// checked: min-notice and max-future, then hostConflicts for every mandatory seat of
+// the booking (booking.Service.MandatorySeats - its own hosts, not the event type's
+// current roster; an optional host never blocks a move), excluding the booking itself.
+// Returns errSlotUnavailable, errCalendarUnavailable (a host's calendar could not be
+// read), or a wrapped internal error.
 //
 // Deliberately does NOT go through loadBookableEventType (its is_active/is_public gate is
 // about NEW bookability, not about whether an EXISTING booking may still be moved — an
-// operator unpublishing an event type shouldn't strand already-booked attendees). Checks
-// every host currently assigned to the booking (booking_hosts), matching
-// booking.Service.Reschedule's own "every host keeps their seat, so every host must be
-// free" semantics — falls back to the booking's primary host_id for a legacy booking with
-// no booking_hosts rows, the same fallback Reschedule itself uses.
-func (h *Handler) validateRescheduleTime(ctx context.Context, bookingID, eventTypeID, fallbackHostID string, newStart, newEnd time.Time) error {
+// operator unpublishing an event type shouldn't strand already-booked attendees).
+func (h *Handler) validateRescheduleTime(ctx context.Context, b *booking.Booking, newStart, newEnd time.Time) error {
 	var et bookableEventType
-	et.ID = eventTypeID
 	if err := h.db.QueryRowContext(ctx,
-		`SELECT min_notice_minutes, max_future_days FROM event_types WHERE id = ?`, eventTypeID).
+		`SELECT min_notice_minutes, max_future_days FROM event_types WHERE id = ?`, b.EventTypeID).
 		Scan(&et.MinNoticeMinutes, &et.MaxFutureDays); err != nil {
 		return fmt.Errorf("load event type constraints: %w", err)
 	}
-
-	hostRows, err := h.db.QueryContext(ctx, `SELECT user_id FROM booking_hosts WHERE booking_id = ?`, bookingID)
+	if !withinBookingWindow(&et, newStart) {
+		return errSlotUnavailable
+	}
+	seats, err := h.bookingSvc.MandatorySeats(ctx, b)
 	if err != nil {
 		return fmt.Errorf("load booking hosts: %w", err)
 	}
-	var hostIDs []string
-	for hostRows.Next() {
-		var u string
-		if err := hostRows.Scan(&u); err != nil {
-			hostRows.Close() // #nosec G104 -- already returning the scan error; nothing more actionable
-			return fmt.Errorf("scan booking host: %w", err)
-		}
-		hostIDs = append(hostIDs, u)
+	conflicts, err := h.hostConflicts(ctx, b.EventTypeID, seats, newStart, newEnd, b.ID)
+	if err != nil {
+		return fmt.Errorf("check hosts: %w", err)
 	}
-	hostRows.Close() // #nosec G104 -- rows already fully consumed above; nothing actionable on close error
-	if err := hostRows.Err(); err != nil {
-		return err
+	if _, busy, unchecked := clearHosts(seats, conflicts); busy {
+		return errSlotUnavailable
+	} else if unchecked {
+		return errCalendarUnavailable
 	}
-	if len(hostIDs) == 0 { // legacy booking with no booking_hosts rows
-		hostIDs = []string{fallbackHostID}
-	}
-	// routingMode "fixed" (i.e. not "round_robin") makes validateBookingTime require EVERY
-	// one of hostIDs to be available — there's no pool to pick from on a reschedule, every
-	// assigned host keeps their seat.
-	return h.validateBookingTime(ctx, &et, "fixed", hostIDs, nil, newStart, newEnd)
+	return nil
 }
 
-// filterAvailableHosts narrows a candidate pool to the hosts actually free
-// within their own configured availability for [startAt, endAt).
-//
-// Why this exists separately from validateBookingTime (#146): that function
-// answers "does this slot exist at all?", which for round-robin means only that
-// AT LEAST ONE candidate is within hours — deliberately, because it mirrors
-// slots.pickHosts, and the public /slots listing must still offer a day where
-// some host is free. It does NOT answer "who gets assigned?", and the
-// assignment happens later inside booking.Service.Create by rotation strategy.
-// Handing Create the unfiltered pool therefore let it pick a host who had
-// declared themselves unavailable, booking them on the available host's slots.
-//
-// calendarFreeHosts does not close this gap: it filters on external calendar
-// BUSY, and returns the pool untouched when no calendar provider is connected —
-// the common self-hosted case, where overrides are the only availability signal.
-//
-// Pure DB reads (no external calls), so this is cheap on the hot path. For
-// non-round-robin modes validateBookingTime has already required every
-// candidate to be available, making this a no-op that preserves behaviour.
-func (h *Handler) filterAvailableHosts(ctx context.Context, et *bookableEventType, candidates []string, startAt, endAt time.Time) ([]string, error) {
-	available := make([]string, 0, len(candidates))
-	for _, hostID := range candidates {
-		ok, err := h.hostAvailableAt(ctx, hostID, et.ID, startAt, endAt)
-		if err != nil {
-			return nil, fmt.Errorf("check host availability: %w", err)
-		}
-		if ok {
-			available = append(available, hostID)
-		}
-	}
-	if len(available) == 0 {
-		return nil, errSlotUnavailable
-	}
-	return available, nil
-}
-
-// hostAvailableAt reports whether [startAt, endAt) falls entirely within one of
+// hostWithinHours reports whether [startAt, endAt) falls entirely within one of
 // userID's configured availability windows (weekly rules, or a date override) for
 // eventTypeID, per internal/slots' own per-date resolution (slots.ResolveDayWindows).
 // Checks the UTC calendar date on each side of startAt too, since a host's local day
 // can straddle a UTC date boundary (the same reasoning as slots_handler.go's busy-
-// window widening).
-//
-// Fork: an unavailable block (unavailable_blocks, set from the Schedule page) over any
-// part of the range also makes the host unavailable.
-func (h *Handler) hostAvailableAt(ctx context.Context, userID, eventTypeID string, startAt, endAt time.Time) (bool, error) {
-	within, err := h.hostWithinHours(ctx, userID, eventTypeID, startAt, endAt)
-	if err != nil || !within {
-		return false, err
-	}
-	blocked, err := h.hostBlocked(ctx, userID, startAt, endAt)
-	return !blocked, err
-}
-
-// hostWithinHours is hostAvailableAt's working-hours half: rules and date overrides only.
+// window widening). Part of hostConflicts; unavailable blocks are its hostBlocked.
 func (h *Handler) hostWithinHours(ctx context.Context, userID, eventTypeID string, startAt, endAt time.Time) (bool, error) {
 	hostLoc, rules, overrides, err := h.loadHostSchedule(ctx, userID, eventTypeID)
 	if err != nil {
@@ -539,25 +431,34 @@ type bookableEventType struct {
 // BookPage), so an operator who unpublishes an event type stops it from being bookable
 // everywhere, not just hidden from its own page.
 func (h *Handler) loadBookableEventType(ctx context.Context, slug string) (*bookableEventType, error) {
-	var et bookableEventType
-	var isActive, isPublic, showTaken int
-	err := h.db.QueryRowContext(ctx, `
+	et, active, public, err := h.queryBookableEventType(ctx, "slug = ?", slug)
+	if err != nil || !active || !public {
+		return nil, errEventTypeNotFound
+	}
+	return et, nil
+}
+
+// queryBookableEventType loads the event type matching where (a fixed column predicate
+// with one placeholder) and reports its active/public flags, which only callers that
+// make NEW bookings gate on.
+func (h *Handler) queryBookableEventType(ctx context.Context, where string, arg any) (et *bookableEventType, active, public bool, err error) {
+	et = &bookableEventType{}
+	err = h.db.QueryRowContext(ctx, `
 		SELECT id, user_id, name, duration_minutes, slot_interval_minutes,
 		       location_type, location_value, allow_phone_call, routing_mode, rr_strategy,
 		       buffer_before_minutes, buffer_after_minutes, min_notice_minutes, max_future_days,
 		       is_active, is_public, show_taken_slots, max_active_bookings, price_cents, currency,
 		       invite_delivery, max_guests, conference_options
-		FROM event_types WHERE slug = ?`, slug).
+		FROM event_types WHERE `+where, arg). // #nosec G202 -- where is a literal column predicate from its callers; the value is bound
 		Scan(&et.ID, &et.UserID, &et.Name, &et.DurationMinutes, &et.SlotIntervalMinutes,
 			&et.LocationType, &et.LocationValue, &et.AllowPhoneCall, &et.RoutingMode, &et.RRStrategy,
 			&et.BufferBeforeMinutes, &et.BufferAfterMinutes, &et.MinNoticeMinutes, &et.MaxFutureDays,
-			&isActive, &isPublic, &showTaken, &et.MaxActiveBookings, &et.PriceCents, &et.Currency,
+			&active, &public, &et.ShowTakenSlots, &et.MaxActiveBookings, &et.PriceCents, &et.Currency,
 			&et.InviteDelivery, &et.MaxGuests, &et.ConferenceOptions)
-	if err != nil || isActive == 0 || isPublic == 0 {
-		return nil, errEventTypeNotFound
+	if err != nil {
+		return nil, false, false, err
 	}
-	et.ShowTakenSlots = showTaken != 0
-	return &et, nil
+	return et, active, public, nil
 }
 
 // createBookingForSlug is the shared public booking-creation path for one event-type slug:
@@ -598,24 +499,10 @@ func (h *Handler) createBookingForSlug(ctx context.Context, slug string, startAt
 	if et.LocationValue != nil {
 		locValue = *et.LocationValue
 	}
-	hosts, err := h.resolveEventTypeHosts(ctx, et.ID)
+	candidates, required, optional, err := h.seatPublicBooking(ctx, et, startAt.UTC(), endAt)
 	if err != nil {
-		return nil, fmt.Errorf("resolve event-type hosts: %w", err)
-	}
-	candidates, required, optional := resolveBookingHostPool(hosts, et.RoutingMode)
-	if len(candidates) == 0 {
-		return nil, errNoHostAvailable
-	}
-	if err := h.validateBookingTime(ctx, et, et.RoutingMode, candidates, required, startAt.UTC(), endAt); err != nil {
-		return nil, err
-	}
-	if candidates, err = h.filterAvailableHosts(ctx, et, candidates, startAt.UTC(), endAt); err != nil {
-		return nil, err
-	}
-	candidates, optional, err = h.calendarFreeHosts(ctx, et, candidates, required, optional, startAt.UTC(), endAt)
-	if err != nil {
-		if !errors.Is(err, errSlotUnavailable) {
-			h.logger.ErrorContext(ctx, "booking calendar check failed", "error", err)
+		if !errors.Is(err, errSlotUnavailable) && !errors.Is(err, errNoHostAvailable) {
+			h.logger.ErrorContext(ctx, "booking host check failed", "error", err)
 		}
 		return nil, err
 	}
@@ -930,8 +817,6 @@ func (h *Handler) CreateBooking(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Resolve candidate hosts by routing mode: rotation hosts for round-robin,
-	// required hosts otherwise. Archived hosts are excluded by resolveEventTypeHosts.
 	req.Phone = strings.TrimSpace(req.Phone)
 	if req.Phone != "" {
 		if !et.AllowPhoneCall || !onlineMeetingLocation(et.LocationType) || len(req.Phone) > 40 || !validPhone(req.Phone) {
@@ -941,37 +826,16 @@ func (h *Handler) CreateBooking(w http.ResponseWriter, r *http.Request) {
 		et.LocationType = "phone"
 		locValue = "tel:" + req.Phone
 	}
-	hosts, err := h.resolveEventTypeHosts(r.Context(), et.ID)
-	if err != nil {
-		h.logger.ErrorContext(r.Context(), "create booking: resolve hosts", "error", err)
-		h.writeError(w, http.StatusInternalServerError, "internal error")
-		return
-	}
-	candidates, required, optional := resolveBookingHostPool(hosts, et.RoutingMode)
-	if len(candidates) == 0 {
-		// No active host can take this booking (e.g. the configured host was archived).
-		h.writeError(w, http.StatusConflict, "this slot is no longer available")
-		return
-	}
-	if err := h.validateBookingTime(r.Context(), et, et.RoutingMode, candidates, required, startAt.UTC(), endAt); err != nil {
-		h.writeError(w, http.StatusConflict, "this slot is no longer available")
-		return
-	}
-	if candidates, err = h.filterAvailableHosts(r.Context(), et, candidates, startAt.UTC(), endAt); err != nil {
-		h.writeError(w, http.StatusConflict, "this slot is no longer available")
-		return
-	}
-
-	candidates, optional, err = h.calendarFreeHosts(r.Context(), et, candidates, required, optional, startAt.UTC(), endAt)
+	candidates, required, optional, err := h.seatPublicBooking(r.Context(), et, startAt.UTC(), endAt)
 	if err != nil {
 		switch {
-		case errors.Is(err, errSlotUnavailable):
+		case errors.Is(err, errSlotUnavailable), errors.Is(err, errNoHostAvailable):
 			h.writeError(w, http.StatusConflict, "this slot is no longer available; please select another time")
 		case errors.Is(err, errCalendarUnavailable):
 			h.logger.ErrorContext(r.Context(), "booking calendar check failed", "error", err)
 			h.writeError(w, http.StatusServiceUnavailable, errCalendarUnavailable.Error())
 		default:
-			h.logger.ErrorContext(r.Context(), "booking calendar check failed", "error", err)
+			h.logger.ErrorContext(r.Context(), "booking host check failed", "error", err)
 			h.writeError(w, http.StatusInternalServerError, "could not complete the booking")
 		}
 		return

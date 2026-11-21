@@ -640,38 +640,23 @@ func TestGenerate_collective_noOverlap_noSlots(t *testing.T) {
 	}
 }
 
-func TestGenerate_priority_firstHostPreferred(t *testing.T) {
-	// Both hosts free for the same window.
-	// priority mode: first host (h1) should be assigned.
-	rules := monRules("09:00", "10:00")
-	got, err := slots.Generate(twoHostReq("priority", rules, rules, nil, nil))
-	if err != nil {
-		t.Fatalf("Generate: %v", err)
-	}
-	for _, s := range got {
-		if len(s.HostIDs) != 1 || s.HostIDs[0] != "h1" {
-			t.Errorf("expected h1 (first in priority list); got %v", s.HostIDs)
-		}
-	}
-}
-
-func TestGenerate_priority_fallsBackToSecond(t *testing.T) {
-	// h1 is fully busy; h2 is free.
+// "fixed" with more than one host gates on every host, as booking does. It used to look
+// at the first host only, offering times the booking then refused because the second
+// host was busy.
+func TestGenerate_fixedWithTwoHosts_requiresBoth(t *testing.T) {
 	date := utcDate(2026, 6, 15)
-	h1Busy := []slots.Interval{busyUTC(9, 0, 17, 0, date)}
 	rules := monRules("09:00", "10:00")
+	h2Busy := []slots.Interval{busyUTC(9, 0, 9, 30, date)}
 
-	got, err := slots.Generate(twoHostReq("priority", rules, rules, h1Busy, nil))
+	got, err := slots.Generate(twoHostReq("fixed", rules, rules, nil, h2Busy))
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
-	if len(got) == 0 {
-		t.Fatal("expected slots from h2; got none")
+	if len(got) != 1 || !got[0].Start.Equal(busyUTC(9, 30, 10, 0, date).Start) {
+		t.Fatalf("got %v; want only 09:30 (h2 is busy at 09:00)", got)
 	}
-	for _, s := range got {
-		if len(s.HostIDs) != 1 || s.HostIDs[0] != "h2" {
-			t.Errorf("expected h2 (fallback); got %v", s.HostIDs)
-		}
+	if ids := got[0].HostIDs; len(ids) != 2 || ids[0] != "h1" || ids[1] != "h2" {
+		t.Errorf("host ids = %v; want both hosts, h1 first", ids)
 	}
 }
 

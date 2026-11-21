@@ -234,26 +234,11 @@ func (h *Handler) RescheduleByToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var durMins int
-	if err := h.db.QueryRowContext(r.Context(),
-		`SELECT duration_minutes FROM event_types WHERE id = ?`, b.EventTypeID).
-		Scan(&durMins); err != nil {
-		h.logger.ErrorContext(r.Context(), "reschedule: load duration", "error", err)
-		h.writeError(w, http.StatusInternalServerError, "internal error")
-		return
-	}
-
-	previousStart := b.StartAt
-	previousEnd := b.EndAt
-	newEnd := newStart.Add(time.Duration(durMins) * time.Minute)
-
-	if err := h.validateRescheduleTime(r.Context(), b.ID, b.EventTypeID, b.HostID, newStart, newEnd); err != nil {
-		if errors.Is(err, errSlotUnavailable) {
-			h.writeError(w, http.StatusConflict, "that time slot is no longer available")
-			return
-		}
-		h.logger.ErrorContext(r.Context(), "reschedule: validate time", "error", err)
-		h.writeError(w, http.StatusInternalServerError, "internal error")
+	// The booking keeps its own length, as on the admin side: a staff appointment can be
+	// longer or shorter than the event type, and its manage page offers slots of that length.
+	previousStart, previousEnd := b.StartAt, b.EndAt
+	newEnd := newStart.Add(previousEnd.Sub(previousStart))
+	if !h.rescheduleTimeOK(r.Context(), w, b, newStart, newEnd, "reschedule") {
 		return
 	}
 

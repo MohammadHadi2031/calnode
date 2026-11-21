@@ -22,6 +22,8 @@
 		type Conflict,
 		type StaffBooking,
 		type StaffCalendar,
+		type StaffDirectory,
+		type StaffEventType,
 		type StaffHost,
 		type UnavailableBlock
 	} from '$lib/api';
@@ -37,7 +39,9 @@
 	import { Input } from '$lib/components/ui/input';
 	import { Label } from '$lib/components/ui/label';
 	import { Switch } from '$lib/components/ui/switch';
+	import * as Tooltip from '$lib/components/ui/tooltip';
 	import { toast } from 'svelte-sonner';
+	import CrownIcon from '@lucide/svelte/icons/crown';
 	import GlobeIcon from '@lucide/svelte/icons/globe';
 	import PlusIcon from '@lucide/svelte/icons/plus';
 	import XIcon from '@lucide/svelte/icons/x';
@@ -159,6 +163,8 @@
 	// ---------------------------------------------------------------------------------
 
 	let hosts = $state<StaffHost[]>([]);
+	/** Every active event type with its roster: the templates an appointment is booked from. */
+	let eventTypes = $state<StaffEventType[]>([]);
 	let selectedHostIds = $state<string[]>([]);
 	let loadingHosts = $state(true);
 	let hostsError = $state('');
@@ -180,16 +186,25 @@
 		for (const c of id) h = (h * 31 + c.charCodeAt(0)) >>> 0;
 		return PALETTE[h % PALETTE.length];
 	}
+	/** Everyone the page can name: the hosts the viewer manages, and every roster host. */
+	type Person = { id: string; name: string; timezone: string; self: boolean };
+	const people = $derived.by(() => {
+		const m = new Map<string, Person>();
+		for (const et of eventTypes) for (const h of et.hosts) m.set(h.id, { id: h.id, name: h.name, timezone: h.timezone, self: false });
+		for (const h of hosts) m.set(h.id, { id: h.id, name: h.name, timezone: h.timezone, self: h.self });
+		return m;
+	});
 	function hostName(id: string): string {
-		return hosts.find((h) => h.id === id)?.name ?? 'Unknown host';
+		return people.get(id)?.name ?? 'Unknown host';
 	}
+	const onSomeRoster = (id: string) => eventTypes.some((et) => et.hosts.some((h) => h.id === id));
 
 	const multiHost = $derived(hosts.length > 1);
 	const storageKey = $derived(`calnode.schedule.hosts.${$currentUser?.id ?? 'anon'}`);
 
 	function defaultSelection(list: StaffHost[]): string[] {
 		const me = list.find((h) => h.self);
-		if (me && me.event_types.length > 0) return [me.id];
+		if (me && onSomeRoster(me.id)) return [me.id];
 		return list.map((h) => h.id);
 	}
 
@@ -348,9 +363,10 @@
 		let destroyed = false;
 		(async () => {
 			try {
-				const res = await api.get<{ hosts: StaffHost[] }>('/v1/staff/hosts');
+				const res = await api.get<StaffDirectory>('/v1/staff/hosts');
 				if (destroyed) return;
 				hosts = res.hosts ?? [];
+				eventTypes = res.event_types ?? [];
 				selectedHostIds = restoreSelection(hosts);
 			} catch (e: any) {
 				if (destroyed) return;
@@ -472,7 +488,13 @@
 	let cEnd = $state('');
 	/** The end was dragged or typed by the user, so it no longer follows the duration. */
 	let cEndManual = $state(false);
+	/** The host of an unavailable block. */
 	let cHostId = $state('');
+	/** An appointment's hosts, in order: exactly these people are booked; the first is the organizer. */
+	let cHostIds = $state<string[]>([]);
+	/** The host list was edited by hand, so picking another event type no longer re-fills it. */
+	let cHostsManual = $state(false);
+	let cAddHost = $state('');
 	let cEventTypeId = $state('');
 	/**
 	 * The appointment's time zone. Start and end are entered in it, and the booking's
@@ -483,8 +505,8 @@
 	 * Everyone invited, in one list. The first person is the main contact: they get the
 	 * confirmation with the reschedule/cancel link. The others are invited as guests.
 	 */
-	type Person = { name: string; email: string };
-	let cPeople = $state<Person[]>([{ name: '', email: '' }]);
+	type Invitee = { name: string; email: string };
+	let cPeople = $state<Invitee[]>([{ name: '', email: '' }]);
 	let cConference = $state('');
 	let cTitle = $state('');
 	let cSync = $state(true);
@@ -493,7 +515,12 @@
 	let cConflicts = $state<Conflict[] | null>(null);
 
 	const cHost = $derived(hosts.find((h) => h.id === cHostId));
-	const cEventType = $derived(cHost?.event_types.find((e) => e.id === cEventTypeId));
+	const cEventType = $derived(eventTypes.find((e) => e.id === cEventTypeId));
+	/** Who can still be added: the hosts the viewer manages and the event type's roster. */
+	const cAddable = $derived.by(() => {
+		const ids = new Set([...hosts.map((h) => h.id), ...(cEventType?.hosts ?? []).map((h) => h.id)]);
+		return [...ids].filter((id) => !cHostIds.includes(id)).flatMap((id) => people.get(id) ?? []);
+	});
 	const PLATFORM_LABELS: Record<string, string> = { google_meet: 'Google Meet', teams: 'Microsoft Teams', zoom: 'Zoom' };
 	// The platforms this event type lets the booker pick from (default included; [] = none).
 	const cConfOptions = $derived(cEventType?.conference_options ?? []);
@@ -507,9 +534,10 @@
 		const parties: { who: string; zone?: string }[] = [];
 		if (cMode === 'appointment') parties.push({ who: 'Attendees', zone: cTz });
 		parties.push({ who: viewerWho, zone: viewTz });
-		if (cHost) parties.push({ who: cHost.self ? 'You' : cHost.name, zone: cHost.timezone });
-		// Co-hosts are booked too, so their local time belongs here as well.
-		if (cMode === 'appointment') for (const co of cEventType?.co_hosts ?? []) parties.push({ who: co.name, zone: co.timezone });
+		for (const id of cMode === 'appointment' ? cHostIds : [cHostId]) {
+			const p = people.get(id);
+			if (p) parties.push({ who: p.self ? 'You' : p.name, zone: p.timezone });
+		}
 		return zoneRows(s, e, parties);
 	});
 
@@ -540,15 +568,16 @@
 
 	// Any change to what is being booked makes a shown conflict list stale.
 	$effect(() => {
-		void [cMode, cStart, cEnd, cHostId, cEventTypeId];
+		void [cMode, cStart, cEnd, cHostId, cHostIds, cEventTypeId];
 		cConflicts = null;
 	});
 
 	function defaultHostId(): string {
 		if (selectedHostIds.length === 1) return selectedHostIds[0];
-		const me = hosts.find((h) => h.self && selectedHostIds.includes(h.id));
+		// Yourself only if you host something: a secretary would otherwise book herself.
+		const me = hosts.find((h) => h.self && selectedHostIds.includes(h.id) && onSomeRoster(h.id));
 		if (me) return me.id;
-		return selectedHostIds[0] ?? hosts[0]?.id ?? '';
+		return selectedHostIds.find(onSomeRoster) ?? selectedHostIds[0] ?? hosts[0]?.id ?? '';
 	}
 
 	function applyDefaultEnd() {
@@ -557,23 +586,66 @@
 		if (s) cEnd = toInput(s.plus({ minutes: cEventType.duration_minutes }), cTz);
 	}
 
+	/** A block's host. */
 	function pickHost(id: string) {
 		cHostId = id;
-		const h = hosts.find((x) => x.id === id);
-		// Default to an event type that books this host alone: defaulting to one shared with
-		// co-hosts silently booked them as well.
-		const et = h?.event_types.find((e) => (e.co_hosts ?? []).length === 0) ?? h?.event_types[0];
-		cEventTypeId = et?.id ?? '';
-		cConference = et && (et.conference_options ?? []).length ? et.location_type : '';
-		cSync = !!h?.has_calendar;
-		applyDefaultEnd();
+		cSync = !!hosts.find((x) => x.id === id)?.has_calendar;
+	}
+
+	/** The event type to offer first for host: one they host alone, else any they host. */
+	function defaultEventType(host: string): StaffEventType | undefined {
+		const theirs = eventTypes.filter((et) => et.hosts.some((h) => h.id === host && h.role !== 'optional'));
+		return theirs.find((et) => et.hosts.length === 1) ?? theirs[0] ?? eventTypes[0];
+	}
+
+	/**
+	 * The hosts an event type books by its own routing: every required host, plus for a
+	 * rotation the lead if they are in it (else its first person). The lead goes first when
+	 * on it. Optional hosts are left for the user to add.
+	 */
+	function rosterHosts(et: StaffEventType, lead: string): string[] {
+		const ids = et.hosts.filter((h) => h.role === 'required').map((h) => h.id);
+		const rotation = et.hosts.filter((h) => h.role === 'rotation').map((h) => h.id);
+		if (rotation.length) ids.push(rotation.includes(lead) ? lead : rotation[0]);
+		return ids.includes(lead) ? [lead, ...ids.filter((id) => id !== lead)] : ids;
 	}
 
 	function pickEventType(id: string) {
 		cEventTypeId = id;
-		const et = cHost?.event_types.find((e) => e.id === id);
+		const et = eventTypes.find((e) => e.id === id);
 		cConference = et && (et.conference_options ?? []).length ? et.location_type : '';
+		if (et && !cHostsManual) {
+			const ids = rosterHosts(et, cHostIds[0] ?? '');
+			if (ids.length) cHostIds = ids;
+		}
 		applyDefaultEnd();
+	}
+
+	/** Opens the dialog for host: their usual event type and its people, or just them. */
+	function startFor(host: string) {
+		pickHost(host);
+		const et = defaultEventType(host);
+		cEventTypeId = '';
+		cHostIds = host ? [host] : [];
+		// Someone on no event type (or not on this one) is booked alone, whatever template is picked.
+		cHostsManual = !et?.hosts.some((h) => h.id === host);
+		if (et) pickEventType(et.id);
+	}
+
+	function addHost(id: string) {
+		if (!cHostIds.includes(id)) cHostIds = [...cHostIds, id];
+		cHostsManual = true;
+		cAddHost = '';
+	}
+
+	function removeHost(id: string) {
+		cHostIds = cHostIds.filter((x) => x !== id);
+		cHostsManual = true;
+	}
+
+	function makeOrganizer(id: string) {
+		cHostIds = [id, ...cHostIds.filter((x) => x !== id)];
+		cHostsManual = true;
 	}
 
 	function onStartChange(prev: string) {
@@ -620,7 +692,7 @@
 		cTitle = '';
 		cError = '';
 		cMode = 'appointment';
-		pickHost(defaultHostId());
+		startFor(defaultHostId());
 		cConflicts = null;
 		createOpen = true;
 	}
@@ -638,12 +710,12 @@
 		const e = fromInput(cEnd, cTz);
 		if (!s || !e) { cError = 'Enter a valid start and end.'; return; }
 		if (e <= s) { cError = 'The end must be after the start.'; return; }
-		if (!cHostId) { cError = 'Pick a host.'; return; }
-
 		let path: string;
 		let body: Record<string, unknown>;
 		if (cMode === 'appointment') {
 			if (!cEventTypeId) { cError = 'Pick an event type.'; return; }
+			if (cHostIds.length === 0) { cError = 'Add at least one host.'; return; }
+			if (!cHostIds.some((id) => hosts.some((h) => h.id === id))) { cError = 'Add at least one host whose calendar you manage.'; return; }
 			const [main, ...rest] = cPeople.map((p) => ({ name: p.name.trim(), email: p.email.trim() }));
 			if (!main?.name) { cError = "Enter the main contact's name."; return; }
 			if (!EMAIL_RE.test(main.email)) { cError = "Enter a valid email for the main contact."; return; }
@@ -653,7 +725,7 @@
 			if (!IANAZone.isValidZone(cTz)) { cError = 'Pick a time zone.'; return; }
 			path = '/v1/staff/bookings';
 			body = {
-				host_id: cHostId,
+				host_ids: cHostIds,
 				event_type_id: cEventTypeId,
 				start_at: toUtcIso(s),
 				end_at: toUtcIso(e),
@@ -664,6 +736,7 @@
 			if (guests.length) body.guests = guests;
 			if (cShowConference && cConference) body.conference = cConference;
 		} else {
+			if (!cHostId) { cError = 'Pick a host.'; return; }
 			path = '/v1/unavailable-blocks';
 			body = {
 				host_id: cHostId,
@@ -851,7 +924,7 @@
 	const dHostNames = $derived.by(() => {
 		if (!dBooking) return '';
 		const ids = [dBooking.primary_host_id, ...dBooking.host_ids.filter((id) => id !== dBooking!.primary_host_id)];
-		const known = ids.filter((id) => hosts.some((h) => h.id === id)).map(hostName);
+		const known = ids.filter((id) => people.has(id)).map(hostName);
 		const unknown = ids.length - known.length;
 		return [...known, ...(unknown > 0 ? [`${unknown} other${unknown === 1 ? '' : 's'}`] : [])].join(', ');
 	});
@@ -951,8 +1024,8 @@
 			{ who: 'Attendees', zone: b.attendee_timezone }
 		];
 		for (const id of b.host_ids) {
-			const h = hosts.find((x) => x.id === id);
-			if (h) parties.push({ who: h.self ? 'You' : h.name, zone: h.timezone });
+			const p = people.get(id);
+			if (p) parties.push({ who: p.self ? 'You' : p.name, zone: p.timezone });
 		}
 		return zoneRows(DateTime.fromISO(b.start_at), DateTime.fromISO(b.end_at), parties);
 	});
@@ -1165,7 +1238,7 @@
 				{@render zoneTable(cZoneRows)}
 			{/if}
 
-			{#if hosts.length > 1}
+			{#if cMode === 'unavailable' && hosts.length > 1}
 				<div class="space-y-1.5">
 					<Label>Host</Label>
 					<Select.Root type="single" value={cHostId} onValueChange={(v) => v && pickHost(v)}>
@@ -1185,8 +1258,8 @@
 			{/if}
 
 			{#if cMode === 'appointment'}
-				{#if cHost && cHost.event_types.length === 0}
-					<p class="rounded-md bg-muted px-3 py-2 text-sm text-muted-foreground">{cHost.name} has no active event types to book.</p>
+				{#if eventTypes.length === 0}
+					<p class="rounded-md bg-muted px-3 py-2 text-sm text-muted-foreground">There are no active event types to book from.</p>
 				{:else}
 					<div class="space-y-1.5">
 						<Label>Event type</Label>
@@ -1195,20 +1268,59 @@
 								{cEventType ? `${cEventType.name} · ${cEventType.duration_minutes} min` : 'Pick an event type'}
 							</Select.Trigger>
 							<Select.Content>
-								{#each cHost?.event_types ?? [] as et (et.id)}
+								{#each eventTypes as et (et.id)}
 									<Select.Item value={et.id} label={et.name}>
-										{et.name} · {et.duration_minutes} min{#if (et.co_hosts ?? []).length > 0}<span class="text-muted-foreground">{' '}· with {et.co_hosts.map((c) => c.name).join(', ')}</span>{/if}
+										{et.name} · {et.duration_minutes} min{#if et.hosts.length > 0}<span class="text-muted-foreground">{' '}· {et.hosts.map((h) => h.name).join(', ')}</span>{/if}
 									</Select.Item>
 								{/each}
 							</Select.Content>
 						</Select.Root>
-						{#if (cEventType?.co_hosts ?? []).length > 0}
-							<p class="text-xs text-muted-foreground">
-								Also books {cEventType!.co_hosts.map((c) => c.name).join(', ')}: this event type has more than one host.
-							</p>
-						{/if}
+						<p class="text-xs text-muted-foreground">Sets the length, location and invite. Who attends is the list below.</p>
 					</div>
 				{/if}
+
+				<div class="space-y-1.5">
+					<Label>Hosts</Label>
+					<Tooltip.Provider>
+						<ul class="space-y-1">
+							{#each cHostIds as id, i (id)}
+								<li class="flex items-center gap-2 rounded-md border px-2 py-1 text-sm">
+									<span class="h-2.5 w-2.5 shrink-0 rounded-full" style="background:{hostColor(id)}"></span>
+									<span class="min-w-0 flex-1 truncate">{hostName(id)}{people.get(id)?.self ? ' (you)' : ''}</span>
+									{#if i === 0}
+										<span class="text-xs text-muted-foreground" title="Their calendar holds the meeting and creates its link">organizer</span>
+									{:else}
+										<Tooltip.Root>
+											<Tooltip.Trigger class={buttonVariants({ variant: 'ghost', size: 'icon-sm' })} onclick={() => makeOrganizer(id)} aria-label="Make {hostName(id)} the organizer">
+												<CrownIcon class="size-4" />
+											</Tooltip.Trigger>
+											<Tooltip.Content>Make organizer</Tooltip.Content>
+										</Tooltip.Root>
+									{/if}
+									<Tooltip.Root>
+										<Tooltip.Trigger class={buttonVariants({ variant: 'ghost', size: 'icon-sm' })} onclick={() => removeHost(id)} aria-label="Remove {hostName(id)}">
+											<XIcon class="size-4" />
+										</Tooltip.Trigger>
+										<Tooltip.Content>Remove</Tooltip.Content>
+									</Tooltip.Root>
+								</li>
+							{/each}
+						</ul>
+					</Tooltip.Provider>
+					{#if cAddable.length > 0}
+						<Select.Root type="single" bind:value={cAddHost} onValueChange={(v) => v && addHost(v)}>
+							<Select.Trigger class="w-full" aria-label="Add host">
+								<span class="flex items-center gap-2 text-muted-foreground"><PlusIcon class="size-4" /> Add host</span>
+							</Select.Trigger>
+							<Select.Content>
+								{#each cAddable as p (p.id)}
+									<Select.Item value={p.id} label={p.name}>{p.name}{p.self ? ' (you)' : ''}</Select.Item>
+								{/each}
+							</Select.Content>
+						</Select.Root>
+					{/if}
+					<p class="text-xs text-muted-foreground">Everyone listed is booked. The organizer's calendar holds the meeting and creates its link.</p>
+				</div>
 
 				<fieldset class="space-y-2">
 					<legend class="text-sm font-medium">Attendees</legend>
@@ -1296,7 +1408,7 @@
 				<Button onclick={() => submitCreate(true)} disabled={cBusy}>{cBusy ? 'Saving…' : 'Save anyway'}</Button>
 			{:else}
 				<Button onclick={() => submitCreate(false)}
-					disabled={cBusy || isBlocking(cConflicts) || (cMode === 'appointment' && !cEventTypeId)}>
+					disabled={cBusy || isBlocking(cConflicts) || (cMode === 'appointment' && (!cEventTypeId || cHostIds.length === 0))}>
 					{cBusy ? 'Saving…' : cMode === 'appointment' ? 'Book appointment' : 'Block time'}
 				</Button>
 			{/if}

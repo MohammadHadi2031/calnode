@@ -366,6 +366,7 @@ export type AvailabilityOverride = {
 
 // --- Fork: staff calendar, unavailable blocks, secretaries (docs/fork-staff-calendar.md) ---
 
+/** An event type as a template for a staff appointment (length, location, platforms). */
 export type StaffEventType = {
 	id: string;
 	slug: string;
@@ -376,8 +377,8 @@ export type StaffEventType = {
 	/** The platforms the booker may pick from, default included; [] = no choice. */
 	conference_options: string[];
 	routing_mode: string;
-	/** The other required hosts: booking this event type for the host books them too. */
-	co_hosts: { id: string; name: string; timezone: string }[];
+	/** Its roster, priority order: what the appointment's host list is pre-filled from. */
+	hosts: { id: string; name: string; timezone: string; role: 'required' | 'rotation' | 'optional' }[];
 };
 
 /** A host the caller can manage (self, a secretary assignment, or every host for admins). */
@@ -391,8 +392,10 @@ export type StaffHost = {
 	self: boolean;
 	/** The host has a destination calendar that unavailable blocks can sync to. */
 	has_calendar: boolean;
-	event_types: StaffEventType[];
 };
+
+/** GET /v1/staff/hosts */
+export type StaffDirectory = { hosts: StaffHost[]; event_types: StaffEventType[] };
 
 export type StaffBooking = {
 	id: string;

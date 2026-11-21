@@ -1,7 +1,7 @@
 package handler
 
 import (
-	"database/sql"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -12,7 +12,7 @@ import (
 
 // RescheduleBooking handles PATCH /v1/bookings/{id}/reschedule (admin — host only).
 // Body: {"start_at":"<RFC3339>"}
-// end_at is computed from the event type's duration_minutes.
+// The booking keeps its own length.
 func (h *Handler) RescheduleBooking(w http.ResponseWriter, r *http.Request) {
 	user, _ := userFromContext(r.Context())
 	id := r.PathValue("id")
@@ -35,15 +35,8 @@ func (h *Handler) RescheduleBooking(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Load booking + event type in one query to check ownership and get duration.
-	var hostID, startStr, endStr, status, etSlug, etID string
-	var durMins int
-	err = h.db.QueryRowContext(r.Context(), `
-		SELECT b.host_id, b.start_at, b.end_at, b.status, et.duration_minutes, et.slug, et.id
-		FROM bookings b JOIN event_types et ON et.id = b.event_type_id
-		WHERE b.id = ?`, id).
-		Scan(&hostID, &startStr, &endStr, &status, &durMins, &etSlug, &etID)
-	if errors.Is(err, sql.ErrNoRows) {
+	b, err := h.bookingSvc.Get(r.Context(), id)
+	if errors.Is(err, booking.ErrNotFound) {
 		h.writeError(w, http.StatusNotFound, "booking not found")
 		return
 	}
@@ -53,10 +46,9 @@ func (h *Handler) RescheduleBooking(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Who may reschedule: any host with a seat on the booking (co-hosts included), an
-	// admin, or the primary host's secretary (mayManageBooking), the same people the
-	// Bookings page shows the booking to. It used to be the primary host alone, so an
-	// admin's, secretary's or co-host's reschedule button answered "booking not found".
-	// Return 404 for unauthorized access to avoid leaking booking IDs.
+	// admin, or a secretary of one of its hosts (mayManageBooking), the same people the
+	// Bookings page shows the booking to. Return 404 for unauthorized access to avoid
+	// leaking booking IDs.
 	if ok, err := h.mayManageBooking(r.Context(), user, id); err != nil {
 		h.logger.ErrorContext(r.Context(), "reschedule booking: access", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
@@ -65,47 +57,17 @@ func (h *Handler) RescheduleBooking(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusNotFound, "booking not found")
 		return
 	}
-	if status == "cancelled" {
+	if b.Status == "cancelled" {
 		h.writeError(w, http.StatusConflict, "this booking has been cancelled")
 		return
 	}
 
-	previousStart, err := time.Parse(time.RFC3339Nano, startStr)
-	if err != nil {
-		// Fallback for RFC3339 without nanoseconds.
-		previousStart, err = time.Parse(time.RFC3339, startStr)
-		if err != nil {
-			h.logger.ErrorContext(r.Context(), "reschedule booking: parse start_at", "error", err)
-			h.writeError(w, http.StatusInternalServerError, "internal error")
-			return
-		}
-	}
-	previousEnd, err := time.Parse(time.RFC3339Nano, endStr)
-	if err != nil {
-		previousEnd, err = time.Parse(time.RFC3339, endStr)
-		if err != nil {
-			h.logger.ErrorContext(r.Context(), "reschedule booking: parse end_at", "error", err)
-			h.writeError(w, http.StatusInternalServerError, "internal error")
-			return
-		}
-	}
-
 	// Keep the booking's own length. A staff appointment can be longer or shorter than
-	// the event type (dragged or resized on the Schedule page); rescheduling used to
-	// reset it to the event type's duration without saying so.
-	length := previousEnd.Sub(previousStart)
-	if length <= 0 {
-		length = time.Duration(durMins) * time.Minute
-	}
-	newEnd := newStart.Add(length)
+	// the event type (dragged or resized on the Schedule page).
+	previousStart, previousEnd := b.StartAt, b.EndAt
+	newEnd := newStart.Add(previousEnd.Sub(previousStart))
 
-	if err := h.validateRescheduleTime(r.Context(), id, etID, hostID, newStart, newEnd); err != nil {
-		if errors.Is(err, errSlotUnavailable) {
-			h.writeError(w, http.StatusConflict, "this slot is no longer available")
-			return
-		}
-		h.logger.ErrorContext(r.Context(), "reschedule booking: validate time", "error", err)
-		h.writeError(w, http.StatusInternalServerError, "internal error")
+	if !h.rescheduleTimeOK(r.Context(), w, b, newStart, newEnd, "reschedule booking") {
 		return
 	}
 
@@ -132,7 +94,25 @@ func (h *Handler) RescheduleBooking(w http.ResponseWriter, r *http.Request) {
 
 	// Side effects (calendar move, Zoom update, emails, webhook, reminders) are shared
 	// with the manage-token reschedule flow — see rescheduleSideEffects in
-	// manage_handler.go. etSlug is unused here now; it's re-derived inside the helper
-	// via loadCancellationData's own join, which is equivalent.
-	go h.rescheduleSideEffects(*updated, etID, previousStart, previousEnd) // #nosec G118 -- deliberately its own context.Background(); see rescheduleSideEffects' doc comment
+	// manage_handler.go.
+	go h.rescheduleSideEffects(*updated, b.EventTypeID, previousStart, previousEnd) // #nosec G118 -- deliberately its own context.Background(); see rescheduleSideEffects' doc comment
+}
+
+// rescheduleTimeOK runs validateRescheduleTime and writes the refusal: 409 when the time
+// doesn't work for a host who must attend, 503 when a host's calendar couldn't be read
+// (a retry may succeed), 500 otherwise. Shared by the admin and manage-link reschedules.
+func (h *Handler) rescheduleTimeOK(ctx context.Context, w http.ResponseWriter, b *booking.Booking, newStart, newEnd time.Time, logTag string) bool {
+	err := h.validateRescheduleTime(ctx, b, newStart, newEnd)
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, errSlotUnavailable):
+		h.writeError(w, http.StatusConflict, "that time slot is no longer available")
+	case errors.Is(err, errCalendarUnavailable):
+		h.writeError(w, http.StatusServiceUnavailable, errCalendarUnavailable.Error())
+	default:
+		h.logger.ErrorContext(ctx, logTag+": validate time", "error", err)
+		h.writeError(w, http.StatusInternalServerError, "internal error")
+	}
+	return false
 }

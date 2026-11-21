@@ -246,6 +246,19 @@ at an unconditional `"zoom"`.
   `allow_conference_choice` is derived/kept in step, not read. Adding an option validates on
   change only (`validateConferenceOptions`).
 
+## Hosts: one check, and seats know their role (fork)
+
+`hostConflicts` (`booking_calendar_check.go`) is the ONE availability check for a host at a
+time: hours, unavailable blocks, Calnode bookings, external calendar (+ buffers). Public
+bookings (`seatPublicBooking`), staff create/move (`checkStaffConflicts`) and every
+reschedule (`validateRescheduleTime`) go through it - they used to be four pipelines that
+disagreed (reschedules skipped calendars; optional hosts skipped working hours). Extend it,
+don't add a fifth. Reschedules check `booking.Service.MandatorySeats` (the booking's own
+non-optional seats, `booking_hosts.is_optional`), never the event type's current roster;
+the manage page and admin Reschedule panel get slots the same way (`bookingSlots`). Staff
+bookings seat exactly the `host_ids` picked, first = primary. ARCHITECTURE §9,
+`docs/fork-staff-calendar.md`.
+
 ## Webhooks fire for the booking's host, unless scoped to all (fork)
 
 A webhook with `scope = 'own'` (the default) fires only for bookings its owner **hosts**.

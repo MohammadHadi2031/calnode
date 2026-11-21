@@ -258,11 +258,9 @@ type; `leastLoadedHost`), `priority` (lowest priority number free first), `soone
 candidates stay in priority order; `pickRotationHost` switches on strategy
 (`internal/booking/service.go`).
 
-Note: the `routing_mode` column actually carries **four** values — the schema also
-defines a distinct `priority` mode alongside `fixed`/`round_robin`/`collective`
-(ranked single-host) — though the two-question editor only ever writes the three in
-the table; ranked selection within a rotation is expressed via `rr_strategy =
-priority`.
+Note: the `routing_mode` column's CHECK still allows a fourth value, `priority`, but
+nothing accepts it any more (create and PATCH both refuse it) and the slot engine has
+no branch for it; ranked selection within a rotation is `rr_strategy = priority`.
 
 Teams are just a one-click way to populate the host list; `event_types.team_id` is
 vestigial for routing. The resolver (`resolveEventTypeHosts`) excludes archived
@@ -284,7 +282,8 @@ Booking and rescheduling pages and the embed widget group the displayed starts i
     host (priority order) → return required + the pick. No rotation pick available
     ⇒ not offered (kept consistent with booking-time assignment, which always needs
     a rotation pick).
-  - `fixed`/default: the single host if free.
+  - `fixed`/default: every host free, all attend (as `collective`). It used to look at
+    the first host only, offering times a booking with a second host then refused.
 - **Slot interval is NOT the duration.** `slot_interval_minutes` is how often a booking may
   *start*; `duration_minutes` is how long it *runs*. They are deliberately independent, which
   is what lets a 45-minute meeting be offered on the hour. New event types default the
@@ -408,7 +407,29 @@ them - the most common "why can't I see those times".
 
 ## 9. Booking lifecycle
 
-New public and assistant bookings recheck selected external calendars before committing. This uses the same buffer orientation and own-event subtraction as the slots page and checks each required host; round-robin routing filters busy candidates and busy optional guests are omitted. A failed provider check rejects the request with HTTP 503 and a retry message; a busy slot returns HTTP 409. Assistant and MCP bookings keep the same distinction. The external check and database write cannot share a transaction. Rescheduling still uses the existing validation path.
+**One host check for every path (fork).** `hostConflicts` (`booking_calendar_check.go`) is
+the only answer to "can this host take [start, end)": working hours, unavailable blocks,
+other Calnode bookings, and external calendar busy (with the event type's buffers, and
+Calnode's own events subtracted, as on the slots page). Every path goes through it:
+public, assistant and MCP bookings via `seatPublicBooking`; staff create and move on the
+Schedule page via `checkStaffConflicts`; the admin, manage-link and MCP reschedules via
+`validateRescheduleTime`. Callers only differ in what a conflict means: a public booking
+refuses (409; 503 when a calendar that decides it could not be read), staff see a
+warning they may override for hosts they manage. Mandatory hosts (required, or every
+host outside round-robin) fail closed; a rotation or optional host with an unreadable
+calendar is just left out. Don't add a fifth pipeline - extend this one. The external
+check and database write cannot share a transaction; `booking.Create` re-checks Calnode
+overlaps atomically.
+
+**Optional seats.** `booking_hosts.is_optional` (migration 90008) marks a host who joined
+as optional. Reschedules and moves check `booking.Service.MandatorySeats` only: a busy
+optional host keeps the invite instead of blocking the move.
+
+**Rescheduling offers the booking's own hosts.** The manage page (`GET
+/manage/{token}/slots`) and the admin Reschedule panel (`GET /v1/bookings/{id}/slots`) use
+`bookingSlots`: the booking's mandatory seats, all free, at the booking's own length, with
+the booking itself not counted as busy - not the event type's current roster, which may
+have gained or lost people since. Every reschedule keeps the booking's length.
 
 Google Meet and Teams event types can opt into `allow_phone_call`. Their booking page and widget then accept an optional `phone` value. A valid number selects a telephone appointment; leaving it empty preserves video. The booking stores its own location type so management pages, calendar retries, and paid confirmation do not generate a video link for a telephone appointment. Event duplication preserves the setting.
 

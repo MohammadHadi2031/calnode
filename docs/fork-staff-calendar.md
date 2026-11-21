@@ -35,9 +35,9 @@ All endpoints need auth. Times are RFC3339; the server returns UTC.
 | Method & path | Who | Body / query | Result |
 |---|---|---|---|
 | `GET /v1/users/me` | any | | adds `secretary_for: [host_id]` |
-| `GET /v1/staff/hosts` | any | | `{hosts:[{id,name,email,timezone,avatar_url,self,has_calendar,event_types:[{id,slug,name,duration_minutes,location_type,allow_conference_choice,conference_options}]}]}`: the hosts the caller can manage, with their active event types |
+| `GET /v1/staff/hosts` | any | | `{hosts:[{id,name,email,timezone,avatar_url,self,has_calendar}], event_types:[{id,slug,name,duration_minutes,location_type,allow_conference_choice,conference_options,routing_mode,hosts:[{id,name,timezone,role}]}]}`: the hosts the caller can manage, and every active event type with its roster |
 | `GET /v1/staff/calendar` | any | `from`, `to` (RFC3339, at most 62 days apart), `host_ids` (comma list; default: every manageable host), `external=1` to include calendar busy | `{bookings:[…], unavailable:[…], busy:[…], busy_errors:[…]}`, see below |
-| `POST /v1/staff/bookings` | manager of `host_id` | `{host_id,event_type_id,start_at,end_at?,name,email,timezone?,guests?:[email \| {name,email}],conference?,force?}` | `201` booking JSON; `409 {error:"conflicts",conflicts:[…]}` unless `force` |
+| `POST /v1/staff/bookings` | manager of at least one of `host_ids` | `{host_ids:[…],event_type_id,start_at,end_at?,name,email,timezone?,guests?:[email \| {name,email}],conference?,force?}` | `201` booking JSON; `409 {error:"conflicts",conflicts:[…]}` unless `force` |
 | `PATCH /v1/staff/bookings/{id}` | manager of the booking's primary host | `{start_at,end_at?,force?}` (`end_at` defaults to start + the current length) | `200` booking JSON; `409` conflicts unless `force` |
 | `POST /v1/staff/bookings/{id}/cancel` | manager of the primary host | `{reason?}` | `200` booking JSON |
 | `POST /v1/unavailable-blocks` | manager of `host_id` | `{host_id,start_at,end_at,title?,sync_to_calendar?:true,force?}` | `201` block; `409` conflicts (an overlapping booking) unless `force` |
@@ -67,8 +67,21 @@ Conflicts (`409`):
 
 `past` and `same_start` can't be overridden. Staff can't book or move into the past, and the `idx_bookings_no_double` index refuses a second live booking with the same primary host and the same start, even with `force`. The client shows any other conflict as a warning and resends the request with `force: true`.
 
-Staff bookings follow the event type's routing, with three differences:
-- In round-robin, the chosen host replaces the rotation pick.
+## Who a staff appointment seats (0.11.2-wisegrid.16)
+
+Staff book **any set of hosts**: exactly the `host_ids` sent attend, all as required hosts,
+and the **first is the primary** (the organizer: their calendar holds the meeting and
+mints its Meet/Teams link). The event type is a template - length, location, platforms,
+invite - and its roster only pre-fills the dialog: required hosts, plus for a rotation the
+host being viewed (or its first person). Optional roster hosts are offered under
+**Add host**. Editing the list by hand stops a later event-type change from re-filling it.
+
+Each host must be an active user the caller manages **or** on the event type's roster,
+and the caller must manage at least one of them (403 otherwise); at most 20. A guest
+whose address is one of the picked hosts is dropped; a roster host who was not picked may
+be invited as a guest.
+
+Otherwise:
 - Min-notice, max-future, the per-email limits and intake questions are skipped.
 - `force` also skips the double-booking check.
 
@@ -93,10 +106,11 @@ The dialog has one **Attendees** list with **Add attendee**. The first person is
   "save anyway". Admins manage everyone, so nothing changes for them.
 - **An appointment that has already ended can't be moved** (409).
 - **Hosts aren't guests.** A guest address that belongs to a host of the event type is
-  dropped, on the public booking page and here: the host is on the meeting anyway.
-- `GET /v1/staff/hosts` event types carry `routing_mode` and `co_hosts` (the other
-  required hosts). The new-appointment dialog defaults to an event type without
-  co-hosts, names the co-hosts of the one picked, and shows their local time.
+  dropped on the public booking page (the host is on the meeting anyway); on the Schedule
+  page, one that belongs to a picked host (superseded in wisegrid.16, below).
+- The new-appointment dialog defaults to an event type the host runs alone, and shows
+  every picked host's local time. (wisegrid.9 sent `co_hosts`; wisegrid.16 replaced it
+  with each event type's full roster.)
 - Dragging or resizing an **appointment** asks first ("Move this appointment?"), because
   the move emails everyone. Blocks still move straight away.
 - **Bookings page for secretaries:** "Hosts I manage" (`GET /v1/bookings?scope=managed`)
@@ -106,6 +120,13 @@ The dialog has one **Attendees** list with **Add attendee**. The first person is
 - **Slot grid for several hosts:** slot starts follow the event type owner's clock
   (`slots.Request.AlignTZ`), not the first host in priority order, so reordering hosts
   no longer moves every slot. A lone host keeps their own clock.
+
+## Secretaries of any seated host (0.11.2-wisegrid.16)
+
+A secretary manages a booking when they are the secretary of **any** host seated on it,
+not only of its primary host: `mayManageBooking`, the Schedule's `can_manage` and the
+Bookings page's "Hosts I manage" list all use that rule. `force` still only overrides
+conflicts of hosts the caller manages.
 
 ## Co-hosts manage their shared bookings (0.11.2-wisegrid.11)
 

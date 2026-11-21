@@ -58,13 +58,31 @@ func normalizeGuests(raw []string, organizerEmail string, max int, loc *i18n.Loc
 // The booker can't know which host a round-robin will pick, so every possible host is
 // dropped rather than refused, the same as the booker's own address.
 func (h *Handler) dropHostGuests(ctx context.Context, eventTypeID string, guests []booking.Attendee) ([]booking.Attendee, error) {
-	if len(guests) == 0 {
-		return guests, nil
-	}
-	rows, err := h.db.QueryContext(ctx, `
+	return h.dropGuestsMatching(ctx, guests, `
 		SELECT lower(u.email) FROM users u
 		WHERE u.id IN (SELECT user_id FROM event_type_hosts WHERE event_type_id = ?)
 		   OR u.id = (SELECT user_id FROM event_types WHERE id = ?)`, eventTypeID, eventTypeID)
+}
+
+// dropGuestsWhoAreHosts is dropHostGuests for a staff booking, whose hosts are exactly
+// hostIDs: one of them listed as a guest is dropped, while a roster host who was not
+// picked may still be invited as a guest.
+func (h *Handler) dropGuestsWhoAreHosts(ctx context.Context, hostIDs []string, guests []booking.Attendee) ([]booking.Attendee, error) {
+	args := make([]any, len(hostIDs))
+	for i, id := range hostIDs {
+		args[i] = id
+	}
+	return h.dropGuestsMatching(ctx, guests,
+		`SELECT lower(email) FROM users WHERE id IN (`+placeholders(len(hostIDs))+`)`, args...) // #nosec G202 -- placeholders only; values bound
+}
+
+// dropGuestsMatching removes the guests whose address is among the lowercased emails
+// query returns.
+func (h *Handler) dropGuestsMatching(ctx context.Context, guests []booking.Attendee, query string, args ...any) ([]booking.Attendee, error) {
+	if len(guests) == 0 {
+		return guests, nil
+	}
+	rows, err := h.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

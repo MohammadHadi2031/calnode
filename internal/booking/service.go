@@ -108,6 +108,7 @@ func (s *Service) Create(ctx context.Context, p CreateParams) (*Booking, error) 
 	}
 
 	// Optional hosts attend only if free; a busy one is simply left off.
+	optional := map[string]int{} // host → 1 for an optional seat (booking_hosts.is_optional)
 	for _, hostID := range p.OptionalHosts {
 		if slices.Contains(assigned, hostID) {
 			continue
@@ -118,6 +119,7 @@ func (s *Service) Create(ctx context.Context, p CreateParams) (*Booking, error) 
 		}
 		if !busy {
 			assigned = append(assigned, hostID)
+			optional[hostID] = 1
 		}
 	}
 
@@ -184,9 +186,9 @@ func (s *Service) Create(ctx context.Context, p CreateParams) (*Booking, error) 
 			isPrimary = 1
 		}
 		if _, err = tx.ExecContext(ctx, `
-			INSERT INTO booking_hosts (id, booking_id, user_id, is_primary)
-			VALUES (?, ?, ?, ?)`,
-			uid.New(), bookingID, hostID, isPrimary); err != nil {
+			INSERT INTO booking_hosts (id, booking_id, user_id, is_primary, is_optional)
+			VALUES (?, ?, ?, ?, ?)`,
+			uid.New(), bookingID, hostID, isPrimary, optional[hostID]); err != nil {
 			return nil, fmt.Errorf("booking: insert host: %w", err)
 		}
 	}
@@ -360,6 +362,44 @@ func hostBusy(ctx context.Context, tx *sql.Tx, hostID, start, end, excludeBookin
 	return n > 0, err
 }
 
+// querier is what mandatorySeats reads through: the pool, or a transaction.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// mandatorySeats returns the hosts that must be free for b to move: every seat except an
+// optional one (booking_hosts.is_optional), primary first. A legacy booking with no seat
+// rows falls back to its primary host_id. Fully read before returning, so the caller can
+// query per host on the single-connection pool.
+func mandatorySeats(ctx context.Context, q querier, b *Booking) ([]string, error) {
+	rows, err := q.QueryContext(ctx, `SELECT user_id FROM booking_hosts
+		WHERE booking_id = ? AND is_optional = 0 ORDER BY is_primary DESC, user_id`, b.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		ids = []string{b.HostID}
+	}
+	return ids, nil
+}
+
+// MandatorySeats is mandatorySeats on the pool: the hosts a reschedule of b checks.
+func (s *Service) MandatorySeats(ctx context.Context, b *Booking) ([]string, error) {
+	return mandatorySeats(ctx, s.db, b)
+}
+
 // Get returns a single booking by ID.
 func (s *Service) Get(ctx context.Context, id string) (*Booking, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT `+bookingColumns+` FROM bookings WHERE id = ?`, id)
@@ -530,25 +570,11 @@ func (s *Service) reschedule(ctx context.Context, bookingID string, newStart, ne
 		return nil, ErrAlreadyCancelled
 	}
 
-	// Every host on this booking keeps their seat through a reschedule, so each
-	// must be free at the new time — not just the primary. Read the host list
-	// fully before the per-host overlap queries (single-connection pool).
-	hostRows, err := tx.QueryContext(ctx, `SELECT user_id FROM booking_hosts WHERE booking_id = ?`, bookingID)
+	// Every mandatory host keeps their seat through a reschedule, so each must be free
+	// at the new time — not just the primary. An optional host never blocks the move.
+	hostIDs, err := mandatorySeats(ctx, tx, b)
 	if err != nil {
 		return nil, fmt.Errorf("booking: reschedule hosts: %w", err)
-	}
-	var hostIDs []string
-	for hostRows.Next() {
-		var u string
-		if err := hostRows.Scan(&u); err != nil {
-			hostRows.Close() // #nosec G104 -- already returning the scan error; nothing more actionable
-			return nil, fmt.Errorf("booking: reschedule hosts scan: %w", err)
-		}
-		hostIDs = append(hostIDs, u)
-	}
-	hostRows.Close()       // #nosec G104 -- rows already fully consumed above; nothing actionable on close error
-	if len(hostIDs) == 0 { // legacy booking with no booking_hosts rows
-		hostIDs = []string{b.HostID}
 	}
 	for _, hid := range hostIDs {
 		if allowOverlap {

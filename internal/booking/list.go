@@ -20,9 +20,10 @@ type ListFilter struct {
 	// meetings they are on, not only the ones they lead. Empty lists the whole
 	// workspace; callers MUST gate that on the admin role.
 	ViewerID string
-	// ManagedBy, instead of ViewerID, lists the bookings whose primary host this user is
-	// the secretary of (wisegrid fork: secretary_hosts). It never includes the user's
-	// own bookings; those are ViewerID's.
+	// ManagedBy, instead of ViewerID, lists the bookings any of whose hosts this user is
+	// the secretary of (wisegrid fork: secretary_hosts), primary or co-host - the same
+	// rule as mayManageBooking. It never includes the user's own bookings; those are
+	// ViewerID's.
 	ManagedBy string
 
 	EventTypeID string // event_types.id, not the slug
@@ -111,8 +112,10 @@ func (f ListFilter) where(includeWhen bool) (string, []any) {
 		args = append(args, f.ViewerID, f.ViewerID)
 	}
 	if f.ManagedBy != "" {
-		conds = append(conds, "bookings.host_id IN (SELECT host_id FROM secretary_hosts WHERE secretary_id = ?)")
-		args = append(args, f.ManagedBy)
+		conds = append(conds, `(bookings.host_id IN (SELECT host_id FROM secretary_hosts WHERE secretary_id = ?)
+			OR EXISTS (SELECT 1 FROM booking_hosts bh JOIN secretary_hosts sh ON sh.host_id = bh.user_id
+			           WHERE bh.booking_id = bookings.id AND sh.secretary_id = ?))`)
+		args = append(args, f.ManagedBy, f.ManagedBy)
 	}
 	if f.HostID != "" {
 		conds = append(conds, hostsBooking)

@@ -29,7 +29,7 @@ type EventConfig struct {
 	BufferAfterMinutes  int
 	MinNoticeMinutes    int
 	MaxFutureDays       int
-	// RoutingMode: "fixed" | "round_robin" | "collective" | "priority"
+	// RoutingMode: "fixed" | "round_robin" | "collective"
 	RoutingMode string
 }
 
@@ -328,33 +328,7 @@ func offer(req Request, p params, perStart map[time.Time]map[string]bool) []Slot
 // all of them. For other modes a single host ID is returned as a one-element
 // slice. Round-robin actual assignment happens at booking time (§6.4, §7).
 func pickHosts(hosts []HostAvailability, available map[string]bool, mode string) []string {
-	switch mode {
-	case "collective":
-		// Slot is only offered when every host is free.
-		if len(hosts) == 0 {
-			return nil
-		}
-		for _, h := range hosts {
-			if !available[h.HostID] {
-				return nil
-			}
-		}
-		ids := make([]string, len(hosts))
-		for i, h := range hosts {
-			ids[i] = h.HostID
-		}
-		return ids
-
-	case "priority":
-		// First available host in priority order (caller orders hosts by routing_priority).
-		for _, h := range hosts {
-			if available[h.HostID] {
-				return []string{h.HostID}
-			}
-		}
-		return nil
-
-	case "round_robin":
+	if mode == "round_robin" {
 		// Fixed "required" hosts (if any) must all be free and always attend; one
 		// "rotation" host is picked at booking time. Offer the slot only when every
 		// required host is free AND ≥1 rotation host is free. Hosts with no role tag
@@ -372,32 +346,27 @@ func pickHosts(hosts []HostAvailability, available map[string]bool, mode string)
 		// slot is offered only when one is free. If there's no rotation pool at all
 		// the event is misconfigured for round_robin (it's really a Group) — don't
 		// offer, to stay consistent with booking-time assignment which would 409.
-		rotationFree := false
 		for _, h := range hosts {
-			if h.Role == "required" {
-				continue
+			if h.Role != "required" && available[h.HostID] {
+				return append(out, h.HostID) // first available rotation host (priority order)
 			}
-			if available[h.HostID] {
-				out = append(out, h.HostID) // first available rotation host (priority order)
-				rotationFree = true
-				break
-			}
-		}
-		if !rotationFree {
-			return nil
-		}
-		return out
-
-	default: // "fixed" and fallback
-		if len(hosts) == 0 {
-			return nil
-		}
-		h := hosts[0]
-		if available[h.HostID] {
-			return []string{h.HostID}
 		}
 		return nil
 	}
+	// "collective", "fixed" and anything else: every host must be free, and all attend.
+	// Booking requires the same (booking.Create), so a slot is never offered that a
+	// booking would refuse; "fixed" used to look at the first host only.
+	if len(hosts) == 0 {
+		return nil
+	}
+	ids := make([]string, len(hosts))
+	for i, h := range hosts {
+		if !available[h.HostID] {
+			return nil
+		}
+		ids[i] = h.HostID
+	}
+	return ids
 }
 
 // alignUp rounds t up to the next multiple of interval counted from local midnight on

@@ -16,7 +16,7 @@ import (
 
 // Fork (wisegrid): unavailable blocks - exact UTC ranges a host cannot be booked, set
 // from the Schedule page (migration 90002, docs/fork-staff-calendar.md). They remove
-// slots (hostAvailability adds them to busy), fail hostAvailableAt for public bookings,
+// slots (hostAvailability adds them to busy), are a conflict in hostConflicts,
 // and with sync_to_calendar are mirrored as a busy event on the host's destination
 // calendar.
 

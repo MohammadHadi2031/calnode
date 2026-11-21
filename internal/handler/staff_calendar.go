@@ -74,7 +74,7 @@ func (h *Handler) checkStaffConflicts(ctx context.Context, actor AuthUser, event
 	if len(check) == 0 {
 		return nil, nil
 	}
-	conflicts, err := h.staffConflicts(ctx, eventTypeID, check, start, end, excludeBookingID)
+	conflicts, err := h.hostConflicts(ctx, eventTypeID, check, start, end, excludeBookingID)
 	if err != nil {
 		return nil, err
 	}
@@ -100,74 +100,6 @@ func (h *Handler) userName(ctx context.Context, userID string) string {
 		return email
 	}
 	return name
-}
-
-// staffConflicts checks [start, end) for every host in hostIDs: inside their working
-// hours for eventTypeID, clear of unavailable blocks and other bookings
-// (excludeBookingID: the one being moved), and free on their external calendars.
-func (h *Handler) staffConflicts(ctx context.Context, eventTypeID string, hostIDs []string, start, end time.Time, excludeBookingID string) ([]staffConflict, error) {
-	var out []staffConflict
-	names := map[string]string{}
-	for _, id := range hostIDs {
-		names[id] = h.userName(ctx, id)
-		within, err := h.hostWithinHours(ctx, id, eventTypeID, start, end)
-		if err != nil {
-			return nil, err
-		}
-		if !within {
-			out = append(out, staffConflict{HostID: id, HostName: names[id], Kind: "outside_hours", Detail: "outside working hours"})
-		}
-		blocked, err := h.hostBlocked(ctx, id, start, end)
-		if err != nil {
-			return nil, err
-		}
-		if blocked {
-			out = append(out, staffConflict{HostID: id, HostName: names[id], Kind: "unavailable", Detail: "during an unavailable block"})
-		}
-		overlaps, err := h.bookingOverlapConflicts(ctx, id, names[id], start, end, excludeBookingID)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, overlaps...)
-	}
-
-	gc := h.getCal()
-	if gc == nil || !gc.Any() {
-		return out, nil
-	}
-	cctx, cancel := context.WithTimeout(ctx, calendarCheckTimeout)
-	defer cancel()
-	window := slots.Interval{Start: start, End: end}
-	type verdict struct {
-		free bool
-		err  error
-	}
-	verdicts := make([]verdict, len(hostIDs))
-	var wg sync.WaitGroup
-	for i, id := range hostIDs {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			free, err := h.calendarFreeAt(cctx, gc, id, window)
-			verdicts[i] = verdict{free, err}
-		}()
-	}
-	wg.Wait()
-	for i, id := range hostIDs {
-		switch v := verdicts[i]; {
-		case v.err != nil:
-			h.logger.WarnContext(ctx, "staff calendar: free/busy check", "host", id, "error", v.err)
-			// Say which of the two it is: one needs the host to act, the other only a retry.
-			detail := "their calendar couldn't be reached; try again in a moment"
-			if calendar.IsReauthErr(v.err) {
-				detail = "their calendar connection has expired; they need to reconnect it in Calnode"
-			}
-			out = append(out, staffConflict{HostID: id, HostName: names[id], Kind: "calendar_unchecked", Detail: detail})
-		case !v.free:
-			out = append(out, staffConflict{HostID: id, HostName: names[id], Kind: "calendar", Detail: "busy on their calendar"})
-		}
-	}
-	return out, nil
 }
 
 // pastConflict is the one check force cannot skip.
@@ -196,101 +128,105 @@ type staffEventType struct {
 	// empty when there is no choice (see effectiveConferenceOptions).
 	ConferenceOptions []string `json:"conference_options"`
 	RoutingMode       string   `json:"routing_mode"`
-	// CoHosts are the other required hosts: booking this event type for the host books
-	// them too. The Schedule dialog names them and shows their local time, and prefers
-	// an event type without co-hosts as its default.
-	CoHosts []staffCoHost `json:"co_hosts"`
+	// Hosts is the event type's roster (active users, priority order). The Schedule
+	// dialog pre-fills an appointment's hosts from it; staff may then book any set.
+	Hosts []staffRosterHost `json:"hosts"`
 }
 
-type staffCoHost struct {
+type staffRosterHost struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
 	Timezone string `json:"timezone"`
+	Role     string `json:"role"` // required | rotation | optional
 }
 
-// ListStaffHosts handles GET /v1/staff/hosts.
+// ListStaffHosts handles GET /v1/staff/hosts: the hosts the caller manages, and every
+// active event type with its roster. An event type is a template for a staff booking
+// (length, location, platforms); who attends is chosen separately (CreateStaffBooking).
 func (h *Handler) ListStaffHosts(w http.ResponseWriter, r *http.Request) {
 	actor, _ := userFromContext(r.Context())
-	hosts, err := h.managedHosts(r.Context(), actor)
-	if err != nil {
-		h.logger.ErrorContext(r.Context(), "staff hosts", "error", err)
+	ctx := r.Context()
+	fail := func(what string, err error) {
+		h.logger.ErrorContext(ctx, "staff hosts: "+what, "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
+	}
+	hosts, err := h.managedHosts(ctx, actor)
+	if err != nil {
+		fail("managed", err)
 		return
 	}
 	type hostOut struct {
 		managedHost
-		HasCalendar bool             `json:"has_calendar"`
-		EventTypes  []staffEventType `json:"event_types"`
+		HasCalendar bool `json:"has_calendar"`
 	}
 	out := make([]hostOut, 0, len(hosts))
 	gc := h.getCal()
 	for _, m := range hosts {
-		ho := hostOut{managedHost: m, EventTypes: []staffEventType{}}
-		rows, err := h.db.QueryContext(r.Context(), `
-			SELECT et.id, et.slug, et.name, et.duration_minutes, et.location_type, et.conference_options, et.routing_mode
-			FROM event_types et JOIN event_type_hosts eth ON eth.event_type_id = et.id
-			WHERE eth.user_id = ? AND et.is_active = 1 AND et.archived_at IS NULL
-			ORDER BY et.display_order, et.name COLLATE NOCASE`, m.ID)
-		if err != nil {
-			h.logger.ErrorContext(r.Context(), "staff hosts: event types", "error", err)
-			h.writeError(w, http.StatusInternalServerError, "internal error")
-			return
-		}
-		for rows.Next() {
-			e := staffEventType{CoHosts: []staffCoHost{}}
-			var confOpts string
-			if err := rows.Scan(&e.ID, &e.Slug, &e.Name, &e.DurationMinutes, &e.LocationType, &confOpts, &e.RoutingMode); err != nil {
-				rows.Close() // #nosec G104 -- already returning the scan error
-				h.logger.ErrorContext(r.Context(), "staff hosts: scan event type", "error", err)
-				h.writeError(w, http.StatusInternalServerError, "internal error")
-				return
-			}
-			e.ConferenceOptions = effectiveConferenceOptions(confOpts, e.LocationType)
-			if e.ConferenceOptions == nil {
-				e.ConferenceOptions = []string{}
-			}
-			e.AllowConferenceChoice = len(e.ConferenceOptions) > 0
-			ho.EventTypes = append(ho.EventTypes, e)
-		}
-		rows.Close() // #nosec G104 -- fully consumed
-		// Co-hosts in a second pass: querying inside the open cursor above would deadlock
-		// the single-connection pool.
-		for i := range ho.EventTypes {
-			co, err := h.staffCoHosts(r.Context(), ho.EventTypes[i].ID, m.ID)
-			if err != nil {
-				h.logger.ErrorContext(r.Context(), "staff hosts: co-hosts", "error", err)
-				h.writeError(w, http.StatusInternalServerError, "internal error")
-				return
-			}
-			ho.EventTypes[i].CoHosts = co
-		}
+		ho := hostOut{managedHost: m}
 		if gc != nil {
-			ho.HasCalendar, _ = gc.HasDestination(r.Context(), m.ID)
+			ho.HasCalendar, _ = gc.HasDestination(ctx, m.ID)
 		}
 		out = append(out, ho)
 	}
-	h.writeJSON(w, http.StatusOK, map[string]any{"hosts": out})
-}
 
-// staffCoHosts lists eventTypeID's required hosts other than hostID (active users only).
-func (h *Handler) staffCoHosts(ctx context.Context, eventTypeID, hostID string) ([]staffCoHost, error) {
+	types := []staffEventType{}
+	index := map[string]int{}
 	rows, err := h.db.QueryContext(ctx, `
-		SELECT u.id, u.name, u.iana_timezone FROM event_type_hosts eth JOIN users u ON u.id = eth.user_id
-		WHERE eth.event_type_id = ? AND eth.user_id != ? AND eth.role = 'required' AND u.archived_at IS NULL
-		ORDER BY eth.priority, u.name`, eventTypeID, hostID)
+		SELECT id, slug, name, duration_minutes, location_type, conference_options, routing_mode
+		FROM event_types WHERE is_active = 1 AND archived_at IS NULL
+		ORDER BY display_order, name COLLATE NOCASE`)
 	if err != nil {
-		return nil, err
+		fail("event types", err)
+		return
+	}
+	for rows.Next() {
+		e := staffEventType{Hosts: []staffRosterHost{}}
+		var confOpts string
+		if err := rows.Scan(&e.ID, &e.Slug, &e.Name, &e.DurationMinutes, &e.LocationType, &confOpts, &e.RoutingMode); err != nil {
+			rows.Close() // #nosec G104 -- already returning the scan error
+			fail("scan event type", err)
+			return
+		}
+		e.ConferenceOptions = effectiveConferenceOptions(confOpts, e.LocationType)
+		if e.ConferenceOptions == nil {
+			e.ConferenceOptions = []string{}
+		}
+		e.AllowConferenceChoice = len(e.ConferenceOptions) > 0
+		index[e.ID] = len(types)
+		types = append(types, e)
+	}
+	rows.Close() // #nosec G104 -- fully consumed
+	if err := rows.Err(); err != nil {
+		fail("event types", err)
+		return
+	}
+
+	// Rosters in one query, after the cursor above is closed (single-connection pool).
+	rows, err = h.db.QueryContext(ctx, `
+		SELECT eth.event_type_id, u.id, u.name, u.iana_timezone, eth.role
+		FROM event_type_hosts eth JOIN users u ON u.id = eth.user_id
+		WHERE u.archived_at IS NULL ORDER BY eth.event_type_id, eth.priority, u.name`)
+	if err != nil {
+		fail("rosters", err)
+		return
 	}
 	defer rows.Close()
-	out := []staffCoHost{}
 	for rows.Next() {
-		var c staffCoHost
-		if err := rows.Scan(&c.ID, &c.Name, &c.Timezone); err != nil {
-			return nil, err
+		var etID string
+		var rh staffRosterHost
+		if err := rows.Scan(&etID, &rh.ID, &rh.Name, &rh.Timezone, &rh.Role); err != nil {
+			fail("scan roster", err)
+			return
 		}
-		out = append(out, c)
+		if i, ok := index[etID]; ok {
+			types[i].Hosts = append(types[i].Hosts, rh)
+		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		fail("rosters", err)
+		return
+	}
+	h.writeJSON(w, http.StatusOK, map[string]any{"hosts": out, "event_types": types})
 }
 
 // --- GET /v1/staff/calendar -----------------------------------------------------------
@@ -366,7 +302,7 @@ func (h *Handler) GetStaffCalendar(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	bookings, err := h.staffCalendarBookings(ctx, actor.ID, hostIDs, from, to, manageable)
+	bookings, err := h.staffCalendarBookings(ctx, hostIDs, from, to, manageable)
 	if err != nil {
 		h.logger.ErrorContext(ctx, "staff calendar: bookings", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
@@ -428,7 +364,7 @@ func (h *Handler) GetStaffCalendar(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *Handler) staffCalendarBookings(ctx context.Context, actorID string, hostIDs []string, from, to time.Time, manageable map[string]bool) ([]staffCalendarBooking, error) {
+func (h *Handler) staffCalendarBookings(ctx context.Context, hostIDs []string, from, to time.Time, manageable map[string]bool) ([]staffCalendarBooking, error) {
 	out := []staffCalendarBooking{}
 	if len(hostIDs) == 0 {
 		return out, nil
@@ -463,7 +399,6 @@ func (h *Handler) staffCalendarBookings(ctx context.Context, actorID string, hos
 		}
 		c.StartAt, _ = time.Parse(time.RFC3339Nano, s)
 		c.EndAt, _ = time.Parse(time.RFC3339Nano, e)
-		c.CanManage = manageable[c.PrimaryHostID]
 		c.HostIDs, c.Guests, c.GuestList = []string{}, []string{}, []guestJSON{}
 		index[c.ID] = len(out)
 		out = append(out, c)
@@ -483,11 +418,11 @@ func (h *Handler) staffCalendarBookings(ctx context.Context, actorID string, hos
 		func(id, v string) { out[index[id]].HostIDs = append(out[index[id]].HostIDs, v) }); err != nil {
 		return nil, err
 	}
-	// A co-host manages the meetings they sit on, as on the Bookings page (mayManageBooking).
+	// The same rule as mayManageBooking: the caller manages a booking when they manage
+	// any host seated on it (themselves included). Primary for a legacy seatless row.
 	for i := range out {
-		if !out[i].CanManage && slices.Contains(out[i].HostIDs, actorID) {
-			out[i].CanManage = true
-		}
+		out[i].CanManage = manageable[out[i].PrimaryHostID] ||
+			slices.ContainsFunc(out[i].HostIDs, func(id string) bool { return manageable[id] })
 	}
 	if err := h.scanPairs(ctx, bookingGuestEmailsQuery, ids,
 		func(id, v string) { out[index[id]].Guests = append(out[index[id]].Guests, v) }); err != nil {
@@ -558,13 +493,61 @@ func nameGuests(guests []booking.Attendee, given []staffGuest) {
 	}
 }
 
+// maxStaffHosts caps how many hosts one staff appointment seats.
+const maxStaffHosts = 20
+
+// staffBookingHosts validates the hosts a staff booking asks for and returns them
+// deduplicated, in the order given (the first is the primary). Each must be an active
+// user whom the actor manages or who is on the event type's roster, and the actor must
+// manage at least one of them: a secretary can't book people she has nothing to do with.
+// A refusal comes back as a status and message; err is an internal failure.
+func (h *Handler) staffBookingHosts(ctx context.Context, actor AuthUser, eventTypeID string, given []string) (ids []string, status int, msg string, err error) {
+	for _, id := range given {
+		if id = strings.TrimSpace(id); id != "" && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	switch {
+	case len(ids) == 0:
+		return nil, http.StatusBadRequest, "pick at least one host", nil
+	case len(ids) > maxStaffHosts:
+		return nil, http.StatusBadRequest, "an appointment can have at most 20 hosts", nil
+	}
+	roster, err := h.resolveEventTypeHosts(ctx, eventTypeID) // active users only
+	if err != nil {
+		return nil, 0, "", err
+	}
+	managesOne := false
+	for _, id := range ids {
+		var active int
+		if err := h.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users WHERE id = ? AND archived_at IS NULL`, id).Scan(&active); err != nil {
+			return nil, 0, "", err
+		}
+		if active == 0 {
+			return nil, http.StatusBadRequest, "one of the hosts doesn't exist or has been archived", nil
+		}
+		manages, err := h.canManageHost(ctx, actor, id)
+		if err != nil {
+			return nil, 0, "", err
+		}
+		managesOne = managesOne || manages
+		if !manages && !slices.ContainsFunc(roster, func(e EventHost) bool { return e.UserID == id }) {
+			return nil, http.StatusForbidden, h.userName(ctx, id) + " isn't a host you manage or a host of this event type", nil
+		}
+	}
+	if !managesOne {
+		return nil, http.StatusForbidden, "you don't manage any of these hosts' calendars", nil
+	}
+	return ids, 0, "", nil
+}
+
 // CreateStaffBooking handles POST /v1/staff/bookings.
 func (h *Handler) CreateStaffBooking(w http.ResponseWriter, r *http.Request) {
 	actor, _ := userFromContext(r.Context())
 	ctx := r.Context()
 	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
 	var req struct {
-		HostID      string       `json:"host_id"`
+		HostIDs     []string     `json:"host_ids"`
 		EventTypeID string       `json:"event_type_id"`
 		StartAt     string       `json:"start_at"`
 		EndAt       string       `json:"end_at"`
@@ -581,8 +564,8 @@ func (h *Handler) CreateStaffBooking(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Name = strings.TrimSpace(req.Name)
-	if req.HostID == "" || req.EventTypeID == "" || req.StartAt == "" || req.Name == "" || req.Email == "" {
-		h.writeError(w, http.StatusBadRequest, "host_id, event_type_id, start_at, name and email are required")
+	if len(req.HostIDs) == 0 || req.EventTypeID == "" || req.StartAt == "" || req.Name == "" || req.Email == "" {
+		h.writeError(w, http.StatusBadRequest, "host_ids, event_type_id, start_at, name and email are required")
 		return
 	}
 	email, err := normalizeBookerEmail(req.Email)
@@ -590,17 +573,19 @@ func (h *Handler) CreateStaffBooking(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if ok, err := h.canManageHost(ctx, actor, req.HostID); err != nil {
-		h.logger.ErrorContext(ctx, "staff booking: access", "error", err)
-		h.writeError(w, http.StatusInternalServerError, "internal error")
-		return
-	} else if !ok {
-		h.writeError(w, http.StatusForbidden, "you cannot manage this host's calendar")
-		return
-	}
 	et, slug, err := h.loadStaffEventType(ctx, req.EventTypeID)
 	if err != nil {
 		h.writeError(w, http.StatusNotFound, "event type not found")
+		return
+	}
+	hostIDs, status, msg, err := h.staffBookingHosts(ctx, actor, et.ID, req.HostIDs)
+	if err != nil {
+		h.logger.ErrorContext(ctx, "staff booking: hosts", "error", err)
+		h.writeError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if status != 0 {
+		h.writeError(w, status, msg)
 		return
 	}
 	start, err := time.Parse(time.RFC3339, req.StartAt)
@@ -638,7 +623,7 @@ func (h *Handler) CreateStaffBooking(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if guests, err = h.dropHostGuests(ctx, et.ID, guests); err != nil {
+	if guests, err = h.dropGuestsWhoAreHosts(ctx, hostIDs, guests); err != nil {
 		h.logger.ErrorContext(ctx, "staff booking: host guests", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -653,43 +638,11 @@ func (h *Handler) CreateStaffBooking(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The event type's routing, with the chosen host in the seat they were picked for:
-	// round-robin assigns them instead of rotating; a collective puts them first, so they
-	// are the primary host.
-	hosts, err := h.resolveEventTypeHosts(ctx, et.ID)
-	if err != nil {
-		h.logger.ErrorContext(ctx, "staff booking: hosts", "error", err)
-		h.writeError(w, http.StatusInternalServerError, "internal error")
-		return
-	}
-	candidates, required, optional := resolveBookingHostPool(hosts, et.RoutingMode)
-	switch {
-	case et.RoutingMode == "round_robin" && slices.Contains(candidates, req.HostID):
-		candidates = []string{req.HostID}
-	case et.RoutingMode == "round_robin" && slices.Contains(required, req.HostID):
-		// A fixed host of the rotation: keep the rotation pick, they attend anyway.
-	case slices.Contains(candidates, req.HostID):
-		candidates = append([]string{req.HostID}, slices.DeleteFunc(slices.Clone(candidates), func(id string) bool { return id == req.HostID })...)
-	default:
-		h.writeError(w, http.StatusBadRequest, "this host is not a required or rotation host of that event type")
-		return
-	}
-	if len(candidates) == 0 {
-		h.writeError(w, http.StatusConflict, "no active host can take this booking")
-		return
-	}
-
 	if c := pastConflict(start); c != nil {
 		h.writeConflicts(w, c)
 		return
 	}
-	// Who will attend, for the warnings. A fixed host picked on a round-robin leaves the
-	// rotation pick to Create, which still refuses a double booking unless forced.
-	attending := slices.Clone(required)
-	if et.RoutingMode != "round_robin" || len(candidates) == 1 {
-		attending = append(attending, candidates...)
-	}
-	if conflicts, err := h.checkStaffConflicts(ctx, actor, et.ID, attending, start, end, "", req.Force); err != nil {
+	if conflicts, err := h.checkStaffConflicts(ctx, actor, et.ID, hostIDs, start, end, "", req.Force); err != nil {
 		h.logger.ErrorContext(ctx, "staff booking: conflicts", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -697,24 +650,13 @@ func (h *Handler) CreateStaffBooking(w http.ResponseWriter, r *http.Request) {
 		h.writeConflicts(w, conflicts)
 		return
 	}
-	// Optional hosts join only when nothing is in their way; they never raise a warning.
-	var freeOptional []string
-	for _, id := range optional {
-		if slices.Contains(attending, id) {
-			continue
-		}
-		if cs, err := h.staffConflicts(ctx, et.ID, []string{id}, start, end, ""); err == nil && len(cs) == 0 {
-			freeOptional = append(freeOptional, id)
-		}
-	}
 
+	// Exactly the chosen hosts attend, all of them required; the first is the primary,
+	// whose calendar holds the meeting and mints its link (pickMeetingHost).
 	b, err := h.bookingSvc.Create(ctx, booking.CreateParams{
 		EventTypeID:   et.ID,
-		HostIDs:       candidates,
-		RoutingMode:   et.RoutingMode,
-		RRStrategy:    et.RRStrategy,
-		RequiredHosts: required,
-		OptionalHosts: freeOptional,
+		HostIDs:       hostIDs,
+		RoutingMode:   "collective",
 		StartAt:       start,
 		EndAt:         end,
 		LocationValue: locValue,
@@ -729,16 +671,17 @@ func (h *Handler) CreateStaffBooking(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, booking.ErrDoubleBooked) && req.Force:
-			h.writeConflicts(w, sameStartConflict(req.HostID, h.userName(ctx, req.HostID)))
+			h.writeConflicts(w, sameStartConflict(hostIDs[0], h.userName(ctx, hostIDs[0])))
 		case errors.Is(err, booking.ErrDoubleBooked):
-			h.writeConflicts(w, []staffConflict{{HostID: req.HostID, HostName: h.userName(ctx, req.HostID), Kind: "booking", Detail: "overlaps another appointment"}})
+			// Lost a race with another booking after the check above; Create doesn't say whose.
+			h.writeConflicts(w, []staffConflict{{Kind: "booking", Detail: "overlaps another appointment that was just booked"}})
 		default:
 			h.logger.ErrorContext(ctx, "staff booking: create", "error", err)
 			h.writeError(w, http.StatusInternalServerError, "internal error")
 		}
 		return
 	}
-	h.logger.InfoContext(ctx, "staff booking created", "booking_id", b.ID, "by", actor.ID, "host", req.HostID, "forced", req.Force)
+	h.logger.InfoContext(ctx, "staff booking created", "booking_id", b.ID, "by", actor.ID, "hosts", hostIDs, "forced", req.Force)
 
 	bj := toBookingJSON(b)
 	for _, hd := range h.displayHostsForBooking(ctx, b.ID) {
@@ -839,17 +782,12 @@ func (h *Handler) MoveStaffBooking(w http.ResponseWriter, r *http.Request) {
 		h.writeConflicts(w, c)
 		return
 	}
-	hosts, err := h.assignedHosts(ctx, b.ID)
+	// An optional host never blocks a move; they keep the invite (booking.MandatorySeats).
+	hostIDs, err := h.bookingSvc.MandatorySeats(ctx, b)
 	if err != nil {
 		h.logger.ErrorContext(ctx, "staff move: hosts", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
 		return
-	}
-	hostIDs := []string{b.HostID}
-	for _, ah := range hosts {
-		if !slices.Contains(hostIDs, ah.UserID) {
-			hostIDs = append(hostIDs, ah.UserID)
-		}
 	}
 	if conflicts, err := h.checkStaffConflicts(ctx, actor, b.EventTypeID, hostIDs, start, end, b.ID, req.Force); err != nil {
 		h.logger.ErrorContext(ctx, "staff move: conflicts", "error", err)

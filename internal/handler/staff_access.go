@@ -31,15 +31,17 @@ func (h *Handler) canManageHost(ctx context.Context, actor AuthUser, hostID stri
 // mayManageBooking reports whether actor may act on one booking: cancel, reschedule or
 // move it, and use its email log, resends and guests. Admins may for every booking, a
 // host for any booking they hold a seat on (primary host or co-host, the bookings list's
-// visibility rule), and the secretary of the booking's primary host. A booking that does
-// not exist reports false.
+// visibility rule), and a secretary of any host seated on it. A booking that does not
+// exist reports false. staffCalendarBookings' can_manage applies the same rule.
 func (h *Handler) mayManageBooking(ctx context.Context, actor AuthUser, bookingID string) (bool, error) {
 	var n int
 	err := h.db.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM bookings b
 		WHERE b.id = ? AND (? OR b.host_id = ?
 		  OR EXISTS (SELECT 1 FROM booking_hosts bh WHERE bh.booking_id = b.id AND bh.user_id = ?)
-		  OR EXISTS (SELECT 1 FROM secretary_hosts sh WHERE sh.secretary_id = ? AND sh.host_id = b.host_id))`,
+		  OR EXISTS (SELECT 1 FROM secretary_hosts sh WHERE sh.secretary_id = ?
+		       AND (sh.host_id = b.host_id
+		            OR sh.host_id IN (SELECT user_id FROM booking_hosts WHERE booking_id = b.id))))`,
 		bookingID, actor.IsAdmin, actor.ID, actor.ID, actor.ID).Scan(&n)
 	return n > 0, err
 }

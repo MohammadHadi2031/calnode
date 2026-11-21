@@ -450,14 +450,13 @@ func (h *Handler) mcpRescheduleBooking(ctx context.Context, _ *mcp.CallToolReque
 	if userID, fullAccess := mcpCallerScope(ctx); !fullAccess && b.HostID != userID {
 		return nil, bookingJSON{}, fmt.Errorf("booking not found: %s", in.BookingID)
 	}
-	var durMins int
-	if err := h.db.QueryRowContext(ctx, `SELECT duration_minutes FROM event_types WHERE id = ?`, b.EventTypeID).Scan(&durMins); err != nil {
-		return nil, bookingJSON{}, fmt.Errorf("load duration: %w", err)
-	}
-	newEnd := newStart.Add(time.Duration(durMins) * time.Minute)
-	if err := h.validateRescheduleTime(ctx, b.ID, b.EventTypeID, b.HostID, newStart, newEnd); err != nil {
-		if errors.Is(err, errSlotUnavailable) {
+	newEnd := newStart.Add(b.EndAt.Sub(b.StartAt)) // the duration is preserved, as the schema says
+	if err := h.validateRescheduleTime(ctx, b, newStart, newEnd); err != nil {
+		switch {
+		case errors.Is(err, errSlotUnavailable):
 			return nil, bookingJSON{}, fmt.Errorf("that time slot is no longer available")
+		case errors.Is(err, errCalendarUnavailable):
+			return nil, bookingJSON{}, errCalendarUnavailable
 		}
 		return nil, bookingJSON{}, fmt.Errorf("validate reschedule time: %w", err)
 	}

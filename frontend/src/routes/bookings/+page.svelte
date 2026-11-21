@@ -52,7 +52,6 @@
 	);
 
 	let reschedulingId = $state<string | null>(null);
-	let reschedulingSlug = $state('');
 	let rescheduleDate = $state('');
 	let slots: { start: string; end: string }[] = $state([]);
 	let slotsLoading = $state(false);
@@ -320,7 +319,6 @@
 
 	function startReschedule(b: Booking) {
 		reschedulingId = b.id;
-		reschedulingSlug = b.event_type_slug ?? '';
 		rescheduleDate = '';
 		slots = [];
 		selectedSlot = '';
@@ -345,7 +343,7 @@
 		try {
 			const tz = profileZone($prefs);
 			const res = await api.get<{ slots: { start: string; end: string }[] }>(
-				`/v1/event-types/${reschedulingSlug}/slots?from=${rescheduleDate}&to=${rescheduleDate}&tz=${encodeURIComponent(tz)}`
+				`/v1/bookings/${reschedulingId}/slots?from=${rescheduleDate}&to=${rescheduleDate}&tz=${encodeURIComponent(tz)}`
 			);
 			slots = res.slots ?? [];
 		} catch (e: any) {
