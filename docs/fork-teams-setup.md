@@ -77,12 +77,24 @@ Meetings → Meeting policies → **Global (Org-wide default)**:
 
 - **Who can bypass the lobby:** Everyone
 - **Anonymous users can join a meeting:** On
+- **Anonymous users and dial-in callers can start a meeting:** On
 
 This is required for this setup, not a preference. The meeting organizer is the shared account
 and every host joins from Google, so to Teams *everyone* is outside the organization. On the
 default policy hosts and leads would all wait in the lobby with nobody inside to admit them.
+
+The third setting is the one that is easy to miss. It is Off by default, and while it is Off
+even "bypass: Everyone" only lets anonymous people in **after a verified participant** (someone
+signed in to the organization, a guest, or a trusted org) has started the meeting. Nobody
+verified ever joins these meetings, so with it Off everyone sits in the lobby. Seen in
+production on 2026-11-18 with the first two already set.
+
+Check the policy actually reaches the shared account: Teams admin center → Users → Manage users
+→ the account → Policies. A directly assigned or group-assigned meeting policy overrides Global.
+
 See `docs/fork-teams-lobby.md` for why Calnode does not set this per meeting. Policy changes can
-take a few hours to apply.
+take up to 24 hours to apply, and a meeting keeps the lobby options it was created with, so
+test with a booking made **after** the change has applied.
 
 ## 4. Server
 
