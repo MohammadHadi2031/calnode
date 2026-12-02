@@ -667,6 +667,7 @@ func (h *Handler) CreateStaffBooking(w http.ResponseWriter, r *http.Request) {
 		Guests:         guests,
 		InviteDelivery: et.InviteDelivery,
 		AllowOverlap:   req.Force,
+		CreatedBy:      actor.ID,
 	})
 	if err != nil {
 		switch {

@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/calnode/calnode/internal/db"
@@ -560,5 +562,98 @@ func TestEnqueue_alsoUserIDsReachTheirOwnWebhooks(t *testing.T) {
 	e.svc.Enqueue(ctx, "booking.email_failed", webhook.BookingPayload{HostID: testUserID}, otherUser)
 	if n := deliveryCount(t, e); n != 1 {
 		t.Errorf("deliveries = %d; want 1", n)
+	}
+}
+
+// The new opt-in fields, loaded from real rows: hosts primary-first then by name,
+// organizer first, created_by joined to users, and an unconfigured webhook unchanged.
+func TestEnqueue_hostsAttendeesCreatedByLocationType(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	for _, q := range []string{
+		`INSERT INTO users (id, email, name) VALUES ('h-zed', 'zed@example.com', 'Zed')`,
+		`INSERT INTO users (id, email, name) VALUES ('h-amy', 'amy@example.com', 'Amy')`,
+		`INSERT INTO event_types (id, user_id, slug, name, duration_minutes) VALUES ('et1', 'user-test-01', 'call', 'Call', 30)`,
+		`INSERT INTO bookings (id, event_type_id, host_id, start_at, end_at, status, location_type, created_by)
+		 VALUES ('b1', 'et1', 'h-zed', '2026-06-15T09:00:00Z', '2026-06-15T09:30:00Z', 'confirmed', 'google_meet', 'user-test-02')`,
+		`INSERT INTO bookings (id, event_type_id, host_id, start_at, end_at, status, location_type)
+		 VALUES ('b2', 'et1', 'h-zed', '2026-06-16T09:00:00Z', '2026-06-16T09:30:00Z', 'confirmed', 'link')`,
+		`INSERT INTO booking_hosts (id, booking_id, user_id, is_primary, is_optional) VALUES ('bh1', 'b1', 'user-test-01', 0, 1)`,
+		`INSERT INTO booking_hosts (id, booking_id, user_id, is_primary, is_optional) VALUES ('bh2', 'b1', 'h-zed', 1, 0)`,
+		`INSERT INTO booking_hosts (id, booking_id, user_id, is_primary, is_optional) VALUES ('bh3', 'b1', 'h-amy', 0, 0)`,
+		`INSERT INTO booking_attendees (id, booking_id, name, email, is_organizer) VALUES ('a1', 'b1', 'Guest', 'guest@example.com', 0)`,
+		`INSERT INTO booking_attendees (id, booking_id, name, email, is_organizer) VALUES ('a2', 'b1', 'Bob', 'bob@example.com', 1)`,
+	} {
+		if _, err := e.db.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	wh, _, _ := e.svc.Create(ctx, testUserID, "https://example.com/hook", []string{"booking.created"})
+	all := []string{"id", "location_type", "hosts", "attendees", "created_by"}
+	if err := e.svc.Update(ctx, testUserID, wh.ID, nil, &all, nil); err != nil {
+		t.Fatal(err)
+	}
+	allScopeWebhook(t, e, testUserID) // a second webhook with no field config (default set)
+
+	data := func(bookingID, webhookID string) map[string]any {
+		t.Helper()
+		if err := e.svc.Enqueue(ctx, "booking.created", webhook.BookingPayload{ID: bookingID, HostID: testUserID}); err != nil {
+			t.Fatal(err)
+		}
+		var raw string
+		if err := e.db.QueryRowContext(ctx, `SELECT payload FROM webhook_deliveries
+			WHERE webhook_id = ? AND booking_id = ? ORDER BY rowid DESC LIMIT 1`, webhookID, bookingID).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		var env struct{ Data map[string]any }
+		if err := json.Unmarshal([]byte(raw), &env); err != nil {
+			t.Fatal(err)
+		}
+		return env.Data
+	}
+
+	d := data("b1", wh.ID)
+	if d["location_type"] != "google_meet" {
+		t.Errorf("location_type = %v", d["location_type"])
+	}
+	var ids []string
+	for _, h := range d["hosts"].([]any) {
+		ids = append(ids, h.(map[string]any)["id"].(string))
+	}
+	if strings.Join(ids, ",") != "h-zed,h-amy,user-test-01" { // primary first, then by name (Amy, Test User)
+		t.Errorf("hosts order = %v", ids)
+	}
+	first := d["hosts"].([]any)[0].(map[string]any)
+	if first["is_primary"] != true || first["is_optional"] != false || first["email"] != "zed@example.com" || first["name"] != "Zed" {
+		t.Errorf("primary host = %v", first)
+	}
+	if last := d["hosts"].([]any)[2].(map[string]any); last["is_optional"] != true {
+		t.Errorf("optional host = %v", last)
+	}
+	at := d["attendees"].([]any)
+	if len(at) != 2 || at[0].(map[string]any)["email"] != "bob@example.com" || at[0].(map[string]any)["is_organizer"] != true ||
+		at[1].(map[string]any)["is_organizer"] != false {
+		t.Errorf("attendees = %v", at)
+	}
+	cb, _ := d["created_by"].(map[string]any)
+	if cb["id"] != "user-test-02" || cb["name"] != "Other User" || cb["email"] != "other@example.com" {
+		t.Errorf("created_by = %v", d["created_by"])
+	}
+
+	d = data("b2", wh.ID) // booker-made: NULL created_by, no seats rows
+	if _, ok := d["created_by"]; ok {
+		t.Errorf("created_by must be omitted for a booker-made booking: %v", d)
+	}
+	if h, ok := d["hosts"].([]any); !ok || len(h) != 0 {
+		t.Errorf("hosts = %v; want []", d["hosts"])
+	}
+
+	// The unconfigured webhook keeps the historical shape.
+	var other string
+	e.db.QueryRowContext(ctx, `SELECT id FROM webhooks WHERE id != ?`, wh.ID).Scan(&other)
+	for _, k := range []string{"hosts", "attendees", "created_by", "location_type"} {
+		if _, ok := data("b1", other)[k]; ok {
+			t.Errorf("default-field webhook must not carry %q", k)
+		}
 	}
 }

@@ -367,3 +367,28 @@ func TestStaffBooking_namedGuestsZoneAndSecretaryAddsGuest(t *testing.T) {
 		t.Errorf("guest_list after add = %+v; want Late Comer added", got)
 	}
 }
+
+// bookings.created_by records the signed-in staff member who booked on the Schedule page;
+// a booking the booker made on the public page stays NULL.
+func TestStaffBooking_recordsCreatedBy(t *testing.T) {
+	f := newStaffFixture(t)
+	if code := f.publicBook(t, f.at("10:00")); code != http.StatusCreated {
+		t.Fatalf("public booking: %d", code)
+	}
+	f.as(t, f.owner, f.h.SetSecretaryHosts, "PUT", "/v1/users/sec-1/secretary-hosts", `{"host_ids":["`+f.owner.ID+`"]}`, f.secretary.ID)
+	body := fmt.Sprintf(`{"host_ids":[%q],"event_type_id":%q,"start_at":%q,"name":"Walk In","email":"walk@in.example","timezone":"UTC"}`,
+		f.owner.ID, f.etID, f.at("14:00"))
+	rec := f.as(t, f.secretary, f.h.CreateStaffBooking, "POST", "/v1/staff/bookings", body, "")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("staff booking: %d %s", rec.Code, rec.Body.String())
+	}
+	var staffBy, publicBy *string
+	f.h.db.QueryRow(`SELECT created_by FROM bookings WHERE id = ?`, idOf(t, rec)).Scan(&staffBy)
+	f.h.db.QueryRow(`SELECT created_by FROM bookings WHERE id != ?`, idOf(t, rec)).Scan(&publicBy)
+	if staffBy == nil || *staffBy != f.secretary.ID {
+		t.Errorf("staff booking created_by = %v; want %s", staffBy, f.secretary.ID)
+	}
+	if publicBy != nil {
+		t.Errorf("public booking created_by = %v; want NULL", *publicBy)
+	}
+}

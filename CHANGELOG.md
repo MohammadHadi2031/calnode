@@ -11,6 +11,14 @@ exact tag (`ghcr.io/calnode/calnode:0.1.0`) if you need stability between upgrad
 
 ## [Unreleased]
 
+### Added
+- **Webhook fields `location_type`, `hosts`, `attendees`, `created_by` (opt-in).** `location_type`
+  is the conference platform (`google_meet`, `teams`, `zoom`, ...); `hosts` lists every host as
+  `{id, name, email, is_primary, is_optional}` (primary first, then by name); `attendees` lists
+  everyone as `{name, email, is_organizer}` (organizer first); `created_by` is `{id, name, email}`
+  of the staff member who booked on the Schedule page and is omitted for bookings the booker made
+  (migration 90009, `bookings.created_by`). Not in the default set, so existing webhooks are unchanged.
+
 ### Fixed
 - **A plain `docker run` no longer loses stored credentials on restart.** The documented
   first install starts Calnode with no `CALNODE_ENCRYPTION_KEY`. With `BASE_URL` on

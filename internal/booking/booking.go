@@ -119,4 +119,7 @@ type CreateParams struct {
 	// AllowOverlap (fork) skips the double-booking check: staff booking over a conflict
 	// they were warned about on the Schedule page. Host selection is otherwise unchanged.
 	AllowOverlap bool
+	// CreatedBy (fork) is the id of the signed-in staff member who made the booking for
+	// someone else; empty (stored NULL) when the booker made it themselves.
+	CreatedBy string
 }

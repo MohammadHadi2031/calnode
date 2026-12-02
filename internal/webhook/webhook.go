@@ -72,6 +72,11 @@ const (
 	FieldAmountPaid      = "amount_paid_cents"
 	FieldCurrency        = "amount_paid_currency"
 	FieldRSVPStatus      = "rsvp_status"
+	// Wisegrid fork: opt-in, never in defaultFields.
+	FieldLocationType = "location_type"
+	FieldHosts        = "hosts"
+	FieldAttendees    = "attendees"
+	FieldCreatedBy    = "created_by"
 	// Set on booking.email_failed only (wisegrid fork, see docs/fork-email-log.md).
 	FieldEmailKind      = "email_kind"
 	FieldEmailStatus    = "email_status"
@@ -89,6 +94,7 @@ var AllFields = []string{
 	FieldAttendeeName, FieldAttendeeEmail, FieldAttendeeTZ, FieldAnswers,
 	FieldPaymentStatus, FieldAmountPaid, FieldCurrency, FieldRSVPStatus,
 	FieldEmailKind, FieldEmailStatus, FieldEmailError, FieldEmailRecipient,
+	FieldLocationType, FieldHosts, FieldAttendees, FieldCreatedBy,
 }
 
 // defaultFields reproduces the original payload (no PII, no answers) so a webhook with no
@@ -355,6 +361,10 @@ type enrichedBooking struct {
 	hostName, hostEmail                     string
 	attendeeName, attendeeEmail, attendeeTZ string
 	answers                                 []map[string]string
+	locationType                            string
+	hosts                                   []map[string]any  // every booking_hosts seat, primary first
+	attendees                               []map[string]any  // every booking_attendees row, organizer first
+	createdBy                               map[string]string // nil when the booker made the booking
 }
 
 // enrich loads the data not carried in BookingPayload (host name/email, event-type
@@ -362,7 +372,8 @@ type enrichedBooking struct {
 // query failure simply leaves those fields empty. Queries are drained sequentially,
 // safe on the single-connection pool, and run before Enqueue opens its tx.
 func (s *Service) enrich(ctx context.Context, p BookingPayload) enrichedBooking {
-	bd := enrichedBooking{core: p, answers: []map[string]string{}}
+	bd := enrichedBooking{core: p, answers: []map[string]string{},
+		hosts: []map[string]any{}, attendees: []map[string]any{}}
 	if p.ID == "" {
 		return bd
 	}
@@ -377,6 +388,47 @@ func (s *Service) enrich(ctx context.Context, p BookingPayload) enrichedBooking 
 		SELECT COALESCE(name,''), COALESCE(email,''), COALESCE(iana_timezone,'')
 		FROM booking_attendees WHERE booking_id = ? AND is_organizer = 1`, p.ID).
 		Scan(&bd.attendeeName, &bd.attendeeEmail, &bd.attendeeTZ)
+
+	_ = s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(location_type,'') FROM bookings WHERE id = ?`, p.ID).Scan(&bd.locationType)
+
+	var cbID, cbName, cbEmail string
+	if s.db.QueryRowContext(ctx, `
+		SELECT u.id, COALESCE(u.name,''), COALESCE(u.email,'')
+		FROM bookings b JOIN users u ON u.id = b.created_by
+		WHERE b.id = ?`, p.ID).Scan(&cbID, &cbName, &cbEmail) == nil {
+		bd.createdBy = map[string]string{"id": cbID, "name": cbName, "email": cbEmail}
+	}
+
+	if rows, err := s.db.QueryContext(ctx, `
+		SELECT u.id, COALESCE(u.name,''), COALESCE(u.email,''), bh.is_primary, bh.is_optional
+		FROM booking_hosts bh JOIN users u ON u.id = bh.user_id
+		WHERE bh.booking_id = ?
+		ORDER BY bh.is_primary DESC, u.name`, p.ID); err == nil {
+		for rows.Next() {
+			var id, name, email string
+			var primary, optional int
+			if err := rows.Scan(&id, &name, &email, &primary, &optional); err == nil {
+				bd.hosts = append(bd.hosts, map[string]any{"id": id, "name": name, "email": email,
+					"is_primary": primary == 1, "is_optional": optional == 1})
+			}
+		}
+		rows.Close() // #nosec G104 -- rows already fully consumed above; nothing actionable on close error
+	}
+
+	if rows, err := s.db.QueryContext(ctx, `
+		SELECT COALESCE(name,''), COALESCE(email,''), is_organizer
+		FROM booking_attendees WHERE booking_id = ?
+		ORDER BY is_organizer DESC, rowid`, p.ID); err == nil {
+		for rows.Next() {
+			var name, email string
+			var org int
+			if err := rows.Scan(&name, &email, &org); err == nil {
+				bd.attendees = append(bd.attendees, map[string]any{"name": name, "email": email, "is_organizer": org == 1})
+			}
+		}
+		rows.Close() // #nosec G104 -- rows already fully consumed above; nothing actionable on close error
+	}
 
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT q.label, ba.value
@@ -415,6 +467,8 @@ func buildData(bd enrichedBooking, fields []string) map[string]any {
 		FieldAttendeeEmail: bd.attendeeEmail,
 		FieldAttendeeTZ:    bd.attendeeTZ,
 		FieldAnswers:       bd.answers,
+		FieldHosts:         bd.hosts,
+		FieldAttendees:     bd.attendees,
 	}
 	omitEmpty := map[string]string{
 		FieldLocation:        bd.core.LocationValue,
@@ -428,6 +482,7 @@ func buildData(bd enrichedBooking, fields []string) map[string]any {
 		FieldEmailStatus:     bd.core.EmailStatus,
 		FieldEmailError:      bd.core.EmailError,
 		FieldEmailRecipient:  bd.core.EmailRecipient,
+		FieldLocationType:    bd.locationType,
 	}
 	out := make(map[string]any, len(fields))
 	for _, f := range fields {
@@ -435,6 +490,8 @@ func buildData(bd enrichedBooking, fields []string) map[string]any {
 			out[f] = v
 		} else if v, ok := omitEmpty[f]; ok && v != "" {
 			out[f] = v
+		} else if f == FieldCreatedBy && bd.createdBy != nil {
+			out[f] = bd.createdBy
 		} else if f == FieldAmountPaid && bd.core.AmountPaidCents > 0 {
 			out[f] = bd.core.AmountPaidCents
 		}

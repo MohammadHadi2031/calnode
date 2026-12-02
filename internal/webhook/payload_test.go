@@ -72,3 +72,48 @@ func TestValidFields_dropsUnknown(t *testing.T) {
 		t.Errorf("ValidFields = %v; want [id attendee_email]", got)
 	}
 }
+
+func TestBuildData_newFieldsAreOptInAndShaped(t *testing.T) {
+	for _, f := range []string{FieldLocationType, FieldHosts, FieldAttendees, FieldCreatedBy} {
+		if !validField[f] {
+			t.Errorf("%q must be selectable", f)
+		}
+		for _, d := range defaultFields {
+			if d == f {
+				t.Errorf("%q must not be in defaultFields", f)
+			}
+		}
+	}
+	bd := enrichedBooking{
+		core:         BookingPayload{ID: "b1"},
+		locationType: "google_meet",
+		hosts:        []map[string]any{{"id": "h1", "name": "A", "email": "a@x", "is_primary": true, "is_optional": false}},
+		attendees:    []map[string]any{{"name": "Bob", "email": "bob@x", "is_organizer": true}},
+		createdBy:    map[string]string{"id": "u1", "name": "Staff", "email": "s@x"},
+	}
+	all := []string{FieldLocationType, FieldHosts, FieldAttendees, FieldCreatedBy}
+	d := buildData(bd, all)
+	if len(d) != 4 || d[FieldLocationType] != "google_meet" || d[FieldCreatedBy].(map[string]string)["id"] != "u1" {
+		t.Errorf("selected fields = %v", d)
+	}
+	if got := d[FieldHosts].([]map[string]any); len(got) != 1 || got[0]["is_primary"] != true {
+		t.Errorf("hosts = %v", got)
+	}
+	// Not selected: absent. NULL created_by / empty location_type: omitted; lists stay [].
+	if d := buildData(bd, []string{FieldID}); len(d) != 1 {
+		t.Errorf("unselected new fields leaked: %v", d)
+	}
+	d = buildData(enrichedBooking{core: BookingPayload{ID: "b1"}, hosts: []map[string]any{}, attendees: []map[string]any{}}, all)
+	if _, ok := d[FieldCreatedBy]; ok {
+		t.Error("created_by must be omitted when NULL")
+	}
+	if _, ok := d[FieldLocationType]; ok {
+		t.Error("empty location_type must be omitted")
+	}
+	if h, ok := d[FieldHosts].([]map[string]any); !ok || len(h) != 0 {
+		t.Errorf("hosts must be present and empty, got %v", d[FieldHosts])
+	}
+	if a, ok := d[FieldAttendees].([]map[string]any); !ok || len(a) != 0 {
+		t.Errorf("attendees must be present and empty, got %v", d[FieldAttendees])
+	}
+}

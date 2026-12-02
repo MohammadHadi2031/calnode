@@ -45,6 +45,8 @@
 			{ key: 'previous_start_at', label: 'Previous start (reschedule)' },
 			{ key: 'previous_end_at', label: 'Previous end (reschedule)' },
 			{ key: 'rsvp_status', label: 'RSVP answer (booking.rsvp)' },
+			{ key: 'location_type', label: 'Conference platform' },
+			{ key: 'created_by', label: 'Created by (staff member)', pii: true },
 		] },
 		{ group: 'Payment', fields: [
 			{ key: 'payment_status', label: 'Payment status' },
@@ -59,11 +61,13 @@
 			{ key: 'host_id', label: 'Host ID' },
 			{ key: 'host_name', label: 'Host name' },
 			{ key: 'host_email', label: 'Host email', pii: true },
+			{ key: 'hosts', label: 'All hosts (list)', pii: true },
 		] },
 		{ group: 'Attendee', pii: true, fields: [
 			{ key: 'attendee_name', label: 'Attendee name', pii: true },
 			{ key: 'attendee_email', label: 'Attendee email', pii: true },
 			{ key: 'attendee_timezone', label: 'Attendee timezone', pii: true },
+			{ key: 'attendees', label: 'All attendees (list)', pii: true },
 		] },
 		{ group: 'Intake', pii: true, fields: [
 			{ key: 'answers', label: 'Intake answers', pii: true },
