@@ -143,3 +143,8 @@ conflicts of hosts the caller manages.
   of a host they don't manage (the primary host, say); that conflict stays blocking.
 - MCP tools keep their own scope (members act on bookings where they are the primary
   host).
+
+## Who made the appointment (0.11.2-wisegrid.17)
+
+`CreateStaffBooking` stores the signed-in staff member in `bookings.created_by`. Webhooks can
+send it as `created_by`; see [fork-webhook-crm-fields.md](fork-webhook-crm-fields.md).

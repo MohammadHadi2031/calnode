@@ -820,6 +820,8 @@ as the desired state:
   (`buildData`) at enqueue time, so each subscriber gets its own `data`. New webhooks
   default to all fields ticked (self-hoster unticks what they don't want); a
   delivery-log view (status/HTTP/attempts) is in the admin webhooks page.
+  Fork: opt-in `location_type`, `hosts`, `attendees` and `created_by` fields — see
+  [fork-webhook-crm-fields.md](fork-webhook-crm-fields.md).
 
 ---
 
