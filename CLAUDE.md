@@ -1,3 +1,11 @@
+# Working style
+
+For non-trivial coding tasks: plan first, then hand implementation to `worker`
+subagents (one per independent piece, run in parallel) with a precise spec
+for each: files, functions, expected behaviour. Then review their changes
+with `git diff` and fix anything wrong or send it back. Do trivial edits
+(a few lines) yourself.
+
 # Calnode — agent notes
 
 Go backend (SQLite, `go:embed`s the built SvelteKit SPA) + SvelteKit 5 admin UI
