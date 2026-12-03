@@ -272,6 +272,16 @@ These files are git-ignored, so findings, which may describe open security issue
 your machine until they're fixed. Before starting a new audit, check the previous report so
 open findings aren't lost.
 
+### Upstream fix checks (fork)
+
+This fork is checked against [Calnode/calnode](https://github.com/Calnode/calnode) `main`
+for bug fixes that also apply here. Next check: review `upstream/main` commits after the
+last one reviewed below. Add a row for each check.
+
+| Date | Last upstream commit reviewed | Applied | Not applied |
+|---|---|---|---|
+| 2026-12-03 | `ce0e1358` | `9e8c84d2`, `05392a82` | `7e679f23`, `e334f89b`, `418f015a`, `60919357`, `a64da0b4`, `01e875a4` |
+
 ---
 
 ## Commercial support

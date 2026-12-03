@@ -20,6 +20,11 @@ exact tag (`ghcr.io/calnode/calnode:0.1.0`) if you need stability between upgrad
   (migration 90009, `bookings.created_by`). Not in the default set, so existing webhooks are unchanged.
 
 ### Fixed
+- **Reminders whose time has already passed are skipped, not sent at once.** A booking made
+  5 hours out with reminders `[24, 2]` used to get the 24-hour ("tomorrow") reminder right
+  after the confirmation, for every host and guest. Same on a reschedule to a nearer slot.
+  A reminder up to 5 minutes late still goes out. (upstream `9e8c84d2`, #266)
+- **Go toolchain 1.26.11**, for the `net/http` advisory GO-2026-6859. (upstream `05392a82`)
 - **A plain `docker run` no longer loses stored credentials on restart.** The documented
   first install starts Calnode with no `CALNODE_ENCRYPTION_KEY`. With `BASE_URL` on
   `http://`, the vault treated that as development mode and generated an ephemeral data key,
